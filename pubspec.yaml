@@ -45,6 +45,7 @@ dependencies:
   path: ^1.9.1
   sherpa_onnx: ^2.0.3
   archive: ^4.7.1
+  flutter_markdown_plus: ^1.0.12
 
 dev_dependencies:
   flutter_test:

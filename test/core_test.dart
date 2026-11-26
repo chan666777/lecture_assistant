@@ -1,9 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lecture_assistant/agent/agent_tools.dart';
+import 'package:lecture_assistant/agent/codex_agent.dart';
 import 'package:lecture_assistant/asr/apple_speech_engine.dart';
 import 'package:lecture_assistant/asr/asr_engine.dart';
 import 'package:lecture_assistant/asr/windows_live_captions_engine.dart';
 import 'package:lecture_assistant/core/segmenter.dart';
 import 'package:lecture_assistant/data/database.dart';
+import 'package:lecture_assistant/llm/summarizer.dart';
+import 'package:lecture_assistant/llm/translator.dart';
 
 void main() {
   group('Segmenter', () {
@@ -279,6 +283,207 @@ void main() {
       );
       expect(s3, ['次のページを見てください。']);
       expect(tail3, 'ここにグラフがあります。');
+    });
+  });
+
+  group('Codex JSONL parser', () {
+    test('parses thread, agent message, tool status, error, and ignores noise', () {
+      expect(parseCodexJsonLine('2026-11-26 ERROR rmcp noise'), isNull);
+
+      final t = parseCodexJsonLine('{"type":"thread.started","thread_id":"tid-123"}');
+      expect(t, isA<CodexThreadStarted>());
+      expect((t as CodexThreadStarted).threadId, 'tid-123');
+
+      final msg = parseCodexJsonLine(
+        '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"已生成课堂总结"}}',
+      );
+      expect(msg, isA<CodexAssistantMessage>());
+      expect((msg as CodexAssistantMessage).text, '已生成课堂总结');
+
+      final cmd = parseCodexJsonLine(
+        '{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"type 课堂笔记.md"}}',
+      );
+      expect(cmd, isA<CodexStatus>());
+
+      final err = parseCodexJsonLine(
+        '{"type":"turn.failed","error":{"message":"{\\"error\\":{\\"message\\":\\"model not found\\"}}"}}',
+      );
+      expect(err, isA<CodexErrorEvent>());
+      expect((err as CodexErrorEvent).message, 'model not found');
+    });
+  });
+
+  group('Batch translation, summarizer, and context budget', () {
+    test('parseBatchTranslations extracts numbered lines cleanly', () {
+      const raw = '''
+[1] 今天我们讲解价格弹性。
+[2] 生活必需品的需求缺乏弹性。
+3. 下周交报告。
+''';
+      final parsed = parseBatchTranslations(raw, 3);
+      expect(parsed[0], '今天我们讲解价格弹性。');
+      expect(parsed[1], '生活必需品的需求缺乏弹性。');
+      expect(parsed[2], '下周交报告。');
+    });
+
+    test('parseSummaryResponse handles fenced JSON and converts 1-based indices', () {
+      const raw = '''
+```json
+{
+  "overall_summary": "本节课讲授了价格弹性的定义以及生活必需品与奢侈品的需求差异。",
+  "latest_topic": "奢侈品价格上涨对需求量的影响",
+  "latest_activity": "布置下周阅读第三章与报告截止日期",
+  "sections": [
+    {"title": "价格弹性概念引入", "summary": "定义价格变化1%带来的需求变化百分比。", "start_sentence": 1, "end_sentence": 5},
+    {"title": "必需品与奢侈品对比", "summary": "对比大米与旅游外食的需求弹性差异。", "start_sentence": 6, "end_sentence": 10}
+  ]
+}
+```
+''';
+      final res = parseSummaryResponse(raw, 10);
+      expect(res.overallSummary, contains('价格弹性'));
+      expect(res.latestTopic, contains('奢侈品'));
+      expect(res.latestActivity, contains('报告'));
+      expect(res.sections.length, 2);
+      expect(res.sections.first.startIndex, 0);
+      expect(res.sections.first.endIndex, 4);
+      expect(res.sections.last.startIndex, 5);
+      expect(res.sections.last.endIndex, 9);
+    });
+
+    test('buildBudgetedLectureContext strictly caps 60k-char lecture and retrieves matching hit', () {
+      final now = DateTime(2026, 11, 26, 10, 0);
+      final bigSegments = List.generate(600, (i) {
+        if (i == 250) {
+          return (
+            time: '25:00',
+            ja: 'レポートの締め切りは十二月十日です。必ず提出してください。',
+            zh: '报告的截止日期是十二月十日，请务必提交。',
+          );
+        }
+        return (
+          time: '00:10',
+          ja: 'これは第${i + 1}番目の長い講義の発言で、経済学のモデルと事例について詳しく説明しています。',
+          zh: '这是第${i + 1}句较长的课堂发言，详细讲解了经济学模型与案例。',
+        );
+      });
+
+      final snap = LectureContextSnapshot(
+        courseName: '経済学入門',
+        summary: CourseSummaryRecord(
+          courseId: 1,
+          overallSummary: '本节课系统介绍了微观经济学中的价格弹性理论。',
+          latestTopic: '市场均衡与税收归宿',
+          latestActivity: '总结本节课要点',
+          summarizedSegmentCount: 600,
+          updatedAt: now,
+        ),
+        sections: [
+          CourseSectionRecord(
+            id: 1,
+            courseId: 1,
+            seqOrder: 0,
+            startIndex: 0,
+            endIndex: 299,
+            title: '价格弹性基础与作业通知',
+            summary: '讲解弹性公式并公布期末报告提交要求。',
+            updatedAt: now,
+          ),
+        ],
+        segments: bigSegments,
+      );
+
+      final ctx = buildBudgetedLectureContext(
+        snap,
+        query: '老师说的报告截止日期是什么时候？',
+        maxChars: 8000,
+      );
+      expect(ctx.length, lessThanOrEqualTo(8000));
+      expect(ctx, contains('价格弹性理论')); // 保留整体总结
+      expect(ctx, contains('价格弹性基础与作业通知')); // 保留小节大纲
+      expect(ctx, contains('十二月十日')); // 成功检索到第 251 句的作业截止日
+      expect(ctx, contains('第600番目')); // 保留最新尾部日语原文（不附带中文译文）
+      expect(ctx, isNot(contains('=>')));
+    });
+
+    test('database stores and retrieves course summaries and sections', () async {
+      final db = await LectureDatabase.openInMemory();
+      addTearDown(db.close);
+
+      final course = await db.createCourse(name: 'テスト講義');
+      await db.upsertCourseSummary(
+        courseId: course.id,
+        overallSummary: '整体内容总结。',
+        latestTopic: '最新讲解主题',
+        latestActivity: '讲解例题',
+        summarizedSegmentCount: 20,
+      );
+      await db.replaceCourseSections(course.id, [
+        (startIndex: 0, endIndex: 9, title: '第一节', summary: '第一节总结'),
+        (startIndex: 10, endIndex: 19, title: '第二节', summary: '第二节总结'),
+      ]);
+
+      final sum = await db.getCourseSummary(course.id);
+      expect(sum?.overallSummary, '整体内容总结。');
+      expect(sum?.latestActivity, '讲解例题');
+      final secs = await db.listCourseSections(course.id);
+      expect(secs.length, 2);
+      expect(secs.last.title, '第二节');
+    });
+
+    test('agent tools fetch section full text, range, search hits, and latest sentences', () {
+      final now = DateTime(2026, 11, 26, 10, 0);
+      final snap = LectureContextSnapshot(
+        courseName: '経済学入門',
+        sections: [
+          CourseSectionRecord(
+            id: 1,
+            courseId: 1,
+            seqOrder: 0,
+            startIndex: 0,
+            endIndex: 1,
+            title: '価格弾力性の定義',
+            summary: '定义价格弹性',
+            updatedAt: now,
+          ),
+          CourseSectionRecord(
+            id: 2,
+            courseId: 1,
+            seqOrder: 1,
+            startIndex: 2,
+            endIndex: 3,
+            title: '課題と締め切り',
+            summary: '布置下周作业',
+            updatedAt: now,
+          ),
+        ],
+        segments: [
+          (time: '00:10', ja: '今日は価格弾力性を学びます。', zh: '今天学习价格弹性。'),
+          (time: '00:25', ja: '需要の変化率を価格の変化率で割ります。', zh: '用需求变化率除以价格变化率。'),
+          (time: '01:00', ja: 'レポートの締め切りは来週の金曜日です。', zh: '报告截止日期是下周五。'),
+          (time: '01:15', ja: '以上です。お疲れ様でした。', zh: '以上就是全部内容，辛苦了。'),
+        ],
+      );
+
+      final sec2 = executeAgentTool('get_section_transcript', {'section_number': 2}, snap);
+      expect(sec2.content, contains('来週の金曜日'));
+      expect(sec2.content, isNot(contains('需要の変化率')));
+      expect(sec2.content, isNot(contains('报告截止日期'))); // Agent 工具只传日语原文
+
+      final search = executeAgentTool('search_transcript', {'keyword': '截止日期'}, snap);
+      expect(search.content, contains('レポートの締め切りは来週の金曜日です。'));
+      expect(search.content, isNot(contains('=>')));
+
+      final latest = executeAgentTool('get_latest_transcript', {'count': 1}, snap);
+      expect(latest.content, contains('お疲れ様でした'));
+
+      final range = executeAgentTool('get_sentence_range', {'start_sentence': 1, 'end_sentence': 2}, snap);
+      expect(range.content, contains('価格弾力性'));
+      expect(range.content, isNot(contains('お疲れ様でした')));
+
+      expect(estimateTextTokens('価格弾力性 hello world'), greaterThan(5));
+      expect(formatTokens(700000), '700k');
+      expect(formatTokens(4250), '4.3k');
     });
   });
 }

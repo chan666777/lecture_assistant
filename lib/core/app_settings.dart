@@ -38,6 +38,15 @@ enum AudioSource {
   final String label;
 }
 
+/// AI 课堂助教后端。
+enum AgentBackend {
+  llmApi('大模型 API（DeepSeek 等・三端通用・推荐）'),
+  localCodex('本机 Codex CLI（仅电脑端）');
+
+  const AgentBackend(this.label);
+  final String label;
+}
+
 /// OpenAI 兼容接口的预设（翻译 / Agent 共用）。
 class LlmPreset {
   const LlmPreset(this.name, this.baseUrl, this.model);
@@ -115,6 +124,28 @@ class AppSettings extends ChangeNotifier {
   String get exportRoot => _s('library.exportRoot', '').trim();
   set exportRoot(String v) => _set('library.exportRoot', v);
 
+  // ---------- AI 课堂助教 ----------
+  AgentBackend get agentBackend {
+    final name = _s('agent.backend', AgentBackend.llmApi.name);
+    return AgentBackend.values
+        .firstWhere((e) => e.name == name, orElse: () => AgentBackend.llmApi);
+  }
+
+  set agentBackend(AgentBackend v) => _set('agent.backend', v.name);
+
+  String get codexExecutable => _s('agent.codex.exe', '').trim();
+  set codexExecutable(String v) => _set('agent.codex.exe', v);
+
+  String get codexModel => _s('agent.codex.model', '').trim();
+  set codexModel(String v) => _set('agent.codex.model', v);
+
+  /// 默认忽略 ~/.codex/config.toml 中可能失效的旧模型配置，直接用 Codex 默认模型。
+  bool get codexIgnoreUserConfig => _prefs.getBool('agent.codex.ignoreUserConfig') ?? true;
+  set codexIgnoreUserConfig(bool v) {
+    _prefs.setBool('agent.codex.ignoreUserConfig', v);
+    notifyListeners();
+  }
+
   // ---------- 翻译大模型 ----------
   String get llmBaseUrl => _s('llm.baseUrl', llmPresets.first.baseUrl).trim();
   set llmBaseUrl(String v) => _set('llm.baseUrl', v);
@@ -126,6 +157,36 @@ class AppSettings extends ChangeNotifier {
   set llmModel(String v) => _set('llm.model', v);
 
   bool get llmConfigured => llmKey.isNotEmpty && llmBaseUrl.isNotEmpty;
+
+  // ---------- 翻译与总结策略 ----------
+  /// 每累积多少句打包翻译一次（默认 10 句，设为 1 即逐句翻译）。
+  int get translateBatchSize => (_prefs.getInt('translate.batchSize') ?? 10).clamp(1, 30);
+  set translateBatchSize(int v) {
+    _prefs.setInt('translate.batchSize', v.clamp(1, 30));
+    notifyListeners();
+  }
+
+  /// 批量翻译时额外附带的前文句数（默认 4 句）。
+  int get translateContextCount => (_prefs.getInt('translate.contextCount') ?? 4).clamp(0, 15);
+  set translateContextCount(int v) {
+    _prefs.setInt('translate.contextCount', v.clamp(0, 15));
+    notifyListeners();
+  }
+
+  /// 听课期间自动总结与分小节的间隔分钟数（默认 5 分钟，0 表示仅手动总结）。
+  int get autoSummaryMinutes => (_prefs.getInt('summary.intervalMin') ?? 5).clamp(0, 30);
+  set autoSummaryMinutes(int v) {
+    _prefs.setInt('summary.intervalMin', v.clamp(0, 30));
+    notifyListeners();
+  }
+
+  /// Agent 上下文自动总结压缩阈值（单位：k tokens，默认 700 表示 700k tokens）。
+  int get agentCompactThresholdK =>
+      (_prefs.getInt('agent.compactThresholdK') ?? 700).clamp(8, 2000);
+  set agentCompactThresholdK(int v) {
+    _prefs.setInt('agent.compactThresholdK', v.clamp(8, 2000));
+    notifyListeners();
+  }
 
   // ---------- 术语 ----------
   /// 全局术语表，每行一条：日语=中文

@@ -20,23 +20,34 @@ import UIKit
   }
 }
 
-/// 原生调用苹果 SFSpeechRecognizer（优先端侧离线识别，停顿感知平滑轮换 + 详细诊断日志）。
+/// 苹果系统语音识别插件：
+/// - iOS 26+ 自动使用新一代 `SpeechAnalyzer` + `SpeechTranscriber`（与 iOS 实时字幕/备忘录同源的端侧神经网络引擎，
+///   无 1 分钟上限、原生区分 volatile 预览与 isFinal 确定句、日语准确率远高于旧版）；
+/// - iOS 15~25 自动回退到 `SFSpeechRecognizer`。
 final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private let audioEngine = AVAudioEngine()
+  private var isRunning = false
+  private var tapInstalled = false
+  private var localeId = "ja-JP"
+  private var contextualTerms: [String] = []
+
+  // ---- iOS 26+ SpeechAnalyzer 状态 ----
+  private var modernActive = false
+  private var modernResultsTask: Task<Void, Never>?
+  private var modernAnalyzerTask: Task<Void, Never>?
+  private var modernInputFinish: (() -> Void)?
+  private var modernFinalize: (() async -> Void)?
+
+  // ---- iOS < 26 旧版 SFSpeechRecognizer 回退状态 ----
   private var speechRecognizer: SFSpeechRecognizer?
   private let requestLock = NSLock()
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
   private var watchdogTimer: Timer?
-
-  private var isRunning = false
-  private var tapInstalled = false
   private var isOnDevice = false
   private var taskGeneration = 0
   private var consecutiveErrors = 0
-  private var localeId = "ja-JP"
-  private var contextualTerms: [String] = []
   private var lastText = ""
   private var taskStartedAt = Date()
   private var lastResultAt = Date()
@@ -69,8 +80,7 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "isSupported":
-      let rec = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP"))
-      result(rec != nil)
+      result(true)
     case "start":
       let args = call.arguments as? [String: Any]
       localeId = (args?["locale"] as? String) ?? "ja-JP"
@@ -91,41 +101,36 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   }
 
   private func requestPermissionsAndStart(result: @escaping FlutterResult) {
-    SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
+    requestMicPermission { [weak self] granted in
       guard let self = self else { return }
-      guard authStatus == .authorized else {
+      guard granted else {
         DispatchQueue.main.async {
           result(FlutterError(
-            code: "SPEECH_DENIED",
-            message: "没有语音识别权限，请在 iPhone「设置 → 隐私与安全性 → 语音识别」中允许本应用。",
+            code: "MIC_DENIED",
+            message: "没有麦克风权限，请在 iPhone「设置 → 隐私与安全性 → 麦克风」中允许本应用。",
             details: nil
           ))
         }
         return
       }
-      self.requestMicPermission { granted in
-        DispatchQueue.main.async {
-          guard granted else {
-            result(FlutterError(
-              code: "MIC_DENIED",
-              message: "没有麦克风权限，请在 iPhone「设置 → 隐私与安全性 → 麦克风」中允许本应用。",
-              details: nil
-            ))
-            return
-          }
+
+      #if compiler(>=6.2)
+      if #available(iOS 26.0, *) {
+        Task { @MainActor in
           do {
-            try self.startSession()
+            try await self.startModernSpeechAnalyzer()
             result(true)
           } catch {
+            self.emit("log", "SpeechAnalyzer 启动失败，自动回退旧版 SFSpeechRecognizer：\(error.localizedDescription)")
             self.stopSession()
-            result(FlutterError(
-              code: "START_FAILED",
-              message: "启动苹果语音识别失败：\(error.localizedDescription)",
-              details: nil
-            ))
+            self.requestLegacyAuthAndStart(result: result)
           }
         }
+        return
       }
+      #endif
+
+      self.requestLegacyAuthAndStart(result: result)
     }
   }
 
@@ -137,7 +142,160 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     }
   }
 
-  private func startSession() throws {
+  // ============================================================================
+  // iOS 26+ 新一代 SpeechAnalyzer + SpeechTranscriber（与 iOS 实时字幕同源引擎）
+  // ============================================================================
+  #if compiler(>=6.2)
+  @available(iOS 26.0, *)
+  @MainActor
+  private func startModernSpeechAnalyzer() async throws {
+    stopSession()
+
+    let requestedLocale = Locale(identifier: localeId)
+    guard let supportedLocale = await SpeechTranscriber.supportedLocale(equivalentTo: requestedLocale) else {
+      throw NSError(domain: "AppleSpeech", code: 10, userInfo: [
+        NSLocalizedDescriptionKey: "SpeechTranscriber 暂不支持语言：\(localeId)"
+      ])
+    }
+
+    let transcriber = SpeechTranscriber(
+      locale: supportedLocale,
+      transcriptionOptions: [],
+      reportingOptions: [.volatileResults],
+      attributeOptions: []
+    )
+
+    // 检查并自动下载系统级日语离线语音模型（如果系统实时字幕已下载过则会秒过）
+    let assetStatus = await AssetInventory.status(forModules: [transcriber])
+    emit("log", "SpeechTranscriber(\(supportedLocale.identifier)) 模型状态：\(assetStatus)")
+    if assetStatus != .installed {
+      emit("partial", "正在准备苹果新版日语端侧语音模型（首次可能需要数秒）…")
+      if let installReq = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        try await installReq.downloadAndInstall()
+      }
+      emit("partial", "")
+    }
+
+    guard let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+      throw NSError(domain: "AppleSpeech", code: 11, userInfo: [
+        NSLocalizedDescriptionKey: "未找到兼容 SpeechAnalyzer 的音频格式"
+      ])
+    }
+
+    let audioSession = AVAudioSession.sharedInstance()
+    try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
+    try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+
+    let inputNode = audioEngine.inputNode
+    let inputFormat = inputNode.outputFormat(forBus: 0)
+    guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+      throw NSError(domain: "AppleSpeech", code: 12, userInfo: [
+        NSLocalizedDescriptionKey: "无法创建音频格式转换器"
+      ])
+    }
+
+    let (inputStream, inputContinuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
+    let analyzer = SpeechAnalyzer(modules: [transcriber])
+
+    let ratio = targetFormat.sampleRate / max(1.0, inputFormat.sampleRate)
+    inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { buffer, _ in
+      let frameCap = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+      guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: max(frameCap, 64)) else {
+        return
+      }
+      var consumed = false
+      var convErr: NSError?
+      let status = converter.convert(to: outBuf, error: &convErr) { _, outStatus in
+        if consumed {
+          outStatus.pointee = .noDataNow
+          return nil
+        }
+        consumed = true
+        outStatus.pointee = .haveData
+        return buffer
+      }
+      if convErr == nil && status != .error && outBuf.frameLength > 0 {
+        inputContinuation.yield(AnalyzerInput(buffer: outBuf))
+      }
+    }
+    tapInstalled = true
+
+    audioEngine.prepare()
+    try audioEngine.start()
+
+    isRunning = true
+    modernActive = true
+    modernInputFinish = { inputContinuation.finish() }
+    modernFinalize = {
+      try? await analyzer.finalizeAndFinishThroughEndOfInput()
+    }
+
+    emit("ready", "speech_analyzer_ios26")
+    emit("log", "SpeechAnalyzer 已启动：输入 \(Int(inputFormat.sampleRate))Hz → 目标 \(Int(targetFormat.sampleRate))Hz")
+
+    modernResultsTask = Task { [weak self] in
+      do {
+        for try await result in transcriber.results {
+          guard let self = self, self.isRunning else { break }
+          let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+          if result.isFinal {
+            if !text.isEmpty {
+              self.emit("final", text)
+            }
+          } else {
+            self.emit("partial", text)
+          }
+        }
+      } catch {
+        guard let self = self, self.isRunning else { return }
+        self.emit("log", "SpeechTranscriber results 错误：\(error.localizedDescription)")
+        self.emit("error", "苹果新版语音识别中断：\(error.localizedDescription)")
+      }
+    }
+
+    modernAnalyzerTask = Task { [weak self] in
+      do {
+        try await analyzer.start(inputSequence: inputStream)
+      } catch {
+        guard let self = self, self.isRunning else { return }
+        self.emit("log", "SpeechAnalyzer 运行错误：\(error.localizedDescription)")
+        self.emit("error", "苹果新版语音分析器错误：\(error.localizedDescription)")
+      }
+    }
+  }
+  #endif
+
+  // ============================================================================
+  // iOS 15~25 回退：旧版 SFSpeechRecognizer
+  // ============================================================================
+  private func requestLegacyAuthAndStart(result: @escaping FlutterResult) {
+    SFSpeechRecognizer.requestAuthorization { [weak self] authStatus in
+      guard let self = self else { return }
+      DispatchQueue.main.async {
+        guard authStatus == .authorized else {
+          result(FlutterError(
+            code: "SPEECH_DENIED",
+            message: "没有语音识别权限，请在 iPhone「设置 → 隐私与安全性 → 语音识别」中允许本应用。",
+            details: nil
+          ))
+          return
+        }
+        do {
+          try self.startLegacySession()
+          result(true)
+        } catch {
+          self.stopSession()
+          result(FlutterError(
+            code: "START_FAILED",
+            message: "启动苹果语音识别失败：\(error.localizedDescription)",
+            details: nil
+          ))
+        }
+      }
+    }
+  }
+
+  private func startLegacySession() throws {
     stopSession()
 
     guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)) else {
@@ -172,24 +330,22 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     try audioEngine.start()
 
     isRunning = true
+    modernActive = false
     consecutiveErrors = 0
-    emit("ready", isOnDevice ? "on_device" : "online")
-    emit("log", "AVAudioEngine 已启动 (\(Int(format.sampleRate))Hz)，onDevice=\(isOnDevice)")
-    startRecognitionTask(reason: "initial")
+    emit("ready", isOnDevice ? "legacy_on_device" : "legacy_online")
+    emit("log", "旧版 SFSpeechRecognizer 已启动 (\(Int(format.sampleRate))Hz)，onDevice=\(isOnDevice)")
+    startLegacyRecognitionTask(reason: "initial")
 
-    // 每 2 秒检查一次：只在合适停顿或接近系统上限时轮换，避免在老师说话中间强行切断
     watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-      self?.checkRotation()
+      self?.checkLegacyRotation()
     }
   }
 
-  private func checkRotation() {
-    guard isRunning else { return }
+  private func checkLegacyRotation() {
+    guard isRunning, !modernActive else { return }
     let now = Date()
     let age = now.timeIntervalSince(taskStartedAt)
     let idle = now.timeIntervalSince(lastResultAt)
-
-    // 离线模式上限放宽（软轮换 90s 等停顿，硬轮换 150s）；在线模式软轮换 45s，硬轮换 55s
     let softLimit: TimeInterval = isOnDevice ? 90.0 : 45.0
     let hardLimit: TimeInterval = isOnDevice ? 150.0 : 55.0
 
@@ -199,12 +355,12 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         emit("segment_end", lastText)
         lastText = ""
       }
-      startRecognitionTask(reason: reason)
+      startLegacyRecognitionTask(reason: reason)
     }
   }
 
-  private func startRecognitionTask(reason: String) {
-    guard isRunning, let recognizer = speechRecognizer else { return }
+  private func startLegacyRecognitionTask(reason: String) {
+    guard isRunning, !modernActive, let recognizer = speechRecognizer else { return }
 
     taskGeneration += 1
     let gen = taskGeneration
@@ -212,7 +368,7 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     taskStartedAt = Date()
     lastResultAt = Date()
     receivedAnyResultInTask = false
-    emit("log", "启动识别任务 #\(gen) (reason=\(reason))")
+    emit("log", "启动旧版识别任务 #\(gen) (reason=\(reason))")
 
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.shouldReportPartialResults = true
@@ -227,7 +383,6 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       request.contextualStrings = Array(contextualTerms.prefix(100))
     }
 
-    // 先把新 request 挂到音频 tap 上，再结束旧 task，尽量减少切换瞬间的音频丢失
     let oldRequest = recognitionRequest
     let oldTask = recognitionTask
     requestLock.lock()
@@ -240,7 +395,7 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
       guard let self = self else { return }
       DispatchQueue.main.async {
-        guard self.isRunning, self.taskGeneration == gen else { return }
+        guard self.isRunning, !self.modernActive, self.taskGeneration == gen else { return }
 
         if let result = result {
           self.consecutiveErrors = 0
@@ -250,22 +405,20 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           self.lastText = text
           self.emit("text", text)
           if result.isFinal {
-            self.emit("log", "任务 #\(gen) 返回 isFinal (len=\(text.count))")
             self.emit("segment_end", text)
             self.lastText = ""
-            self.startRecognitionTask(reason: "is_final")
+            self.startLegacyRecognitionTask(reason: "is_final")
             return
           }
         }
 
         if let error = error {
           let nsErr = error as NSError
-          self.emit("log", "任务 #\(gen) 结束/错误：domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)")
+          self.emit("log", "旧版任务 #\(gen) 错误：domain=\(nsErr.domain) code=\(nsErr.code)")
           if !self.lastText.isEmpty {
             self.emit("segment_end", self.lastText)
             self.lastText = ""
           }
-          // 若任务已经正常运行过或只是静音超时（1110 / 203），不算连续启动失败
           if self.receivedAnyResultInTask || nsErr.code == 1110 || nsErr.code == 203 {
             self.consecutiveErrors = 0
           } else {
@@ -273,8 +426,8 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
           }
           if self.consecutiveErrors <= 5 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-              guard let self = self, self.isRunning, self.taskGeneration == gen else { return }
-              self.startRecognitionTask(reason: "recover_\(nsErr.code)")
+              guard let self = self, self.isRunning, !self.modernActive, self.taskGeneration == gen else { return }
+              self.startLegacyRecognitionTask(reason: "recover_\(nsErr.code)")
             }
           } else {
             self.emit("error", "苹果语音识别中断：\(error.localizedDescription)")
@@ -288,14 +441,29 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private func stopSession() {
     isRunning = false
     taskGeneration += 1
+
+    // 停止新版 SpeechAnalyzer
+    let finishInput = modernInputFinish
+    let finalizeAnalyzer = modernFinalize
+    modernInputFinish = nil
+    modernFinalize = nil
+    finishInput?()
+    if let finalizeAnalyzer = finalizeAnalyzer {
+      Task { await finalizeAnalyzer() }
+    }
+    modernResultsTask?.cancel()
+    modernResultsTask = nil
+    modernAnalyzerTask?.cancel()
+    modernAnalyzerTask = nil
+    modernActive = false
+
+    // 停止旧版 SFSpeechRecognizer
     watchdogTimer?.invalidate()
     watchdogTimer = nil
-
     requestLock.lock()
     recognitionRequest?.endAudio()
     recognitionRequest = nil
     requestLock.unlock()
-
     recognitionTask?.cancel()
     recognitionTask = nil
 

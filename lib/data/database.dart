@@ -163,13 +163,77 @@ class SearchHit {
   final String snippet;
 }
 
-/// 本地 SQLite 数据库：文件夹 → 课程 → 听课记录 → 逐句原文/译文。
+/// 课程的实时整体总结（每 5 分钟自动更新或手动刷新）。
+class CourseSummaryRecord {
+  const CourseSummaryRecord({
+    required this.courseId,
+    required this.overallSummary,
+    required this.latestTopic,
+    required this.latestActivity,
+    required this.summarizedSegmentCount,
+    required this.updatedAt,
+  });
+
+  final int courseId;
+  final String overallSummary;
+  final String latestTopic;
+  final String latestActivity;
+  final int summarizedSegmentCount;
+  final DateTime updatedAt;
+
+  factory CourseSummaryRecord.fromRow(Map<String, Object?> r) => CourseSummaryRecord(
+        courseId: r['course_id'] as int,
+        overallSummary: (r['overall_summary'] as String?) ?? '',
+        latestTopic: (r['latest_topic'] as String?) ?? '',
+        latestActivity: (r['latest_activity'] as String?) ?? '',
+        summarizedSegmentCount: (r['summarized_count'] as int?) ?? 0,
+        updatedAt: _ms(r['updated_at']),
+      );
+}
+
+/// 课程内容自动划分的小节（小标题 + ≤100字总结 + 对应句子范围）。
+class CourseSectionRecord {
+  const CourseSectionRecord({
+    required this.id,
+    required this.courseId,
+    required this.seqOrder,
+    required this.startIndex,
+    required this.endIndex,
+    required this.title,
+    required this.summary,
+    required this.updatedAt,
+  });
+
+  final int id;
+  final int courseId;
+  final int seqOrder;
+
+  /// 在课程 segments 列表中的 0-based 起止下标（闭区间）
+  final int startIndex;
+  final int endIndex;
+  final String title;
+  final String summary;
+  final DateTime updatedAt;
+
+  factory CourseSectionRecord.fromRow(Map<String, Object?> r) => CourseSectionRecord(
+        id: r['id'] as int,
+        courseId: r['course_id'] as int,
+        seqOrder: r['seq_order'] as int,
+        startIndex: r['start_idx'] as int,
+        endIndex: r['end_idx'] as int,
+        title: (r['title'] as String?) ?? '',
+        summary: (r['summary'] as String?) ?? '',
+        updatedAt: _ms(r['updated_at']),
+      );
+}
+
+/// 本地 SQLite 数据库：文件夹 → 课程 → 听课记录 → 逐句原文/译文 + 总结/小节。
 class LectureDatabase {
   LectureDatabase._(this._db);
 
   final Database _db;
   static bool _ffiInitialized = false;
-  static const schemaVersion = 2;
+  static const schemaVersion = 3;
 
   static void ensureInitialized() {
     if (_ffiInitialized) return;
@@ -217,6 +281,34 @@ class LectureDatabase {
       )
     ''');
 
+  static Future<void> _createSummaryTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS course_summaries (
+        course_id INTEGER PRIMARY KEY REFERENCES courses(id) ON DELETE CASCADE,
+        overall_summary TEXT NOT NULL DEFAULT '',
+        latest_topic TEXT NOT NULL DEFAULT '',
+        latest_activity TEXT NOT NULL DEFAULT '',
+        summarized_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS course_sections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+        seq_order INTEGER NOT NULL,
+        start_idx INTEGER NOT NULL,
+        end_idx INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_sections_course ON course_sections(course_id, seq_order)',
+    );
+  }
+
   static Future<void> _onCreate(Database db, int version) async {
     await _createFolders(db);
     await db.execute('''
@@ -251,6 +343,7 @@ class LectureDatabase {
         state TEXT NOT NULL DEFAULT 'done'
       )
     ''');
+    await _createSummaryTables(db);
     await _createIndexes(db);
   }
 
@@ -279,6 +372,9 @@ class LectureDatabase {
         await db.update('sessions', {'course_id': id}, where: 'course_id IS NULL');
       }
       await _createIndexes(db);
+    }
+    if (oldVersion < 3) {
+      await _createSummaryTables(db);
     }
   }
 
@@ -626,6 +722,71 @@ class LectureDatabase {
       ORDER BY s.started_at ASC, s.id ASC, g.seq ASC, g.id ASC
     ''', [courseId]);
     return rows.map(SegmentRecord.fromRow).toList();
+  }
+
+  // ------------------------------------------------------------------ 课程总结与小节
+
+  Future<CourseSummaryRecord?> getCourseSummary(int courseId) async {
+    final rows = await _db.query(
+      'course_summaries',
+      where: 'course_id = ?',
+      whereArgs: [courseId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : CourseSummaryRecord.fromRow(rows.first);
+  }
+
+  Future<void> upsertCourseSummary({
+    required int courseId,
+    required String overallSummary,
+    required String latestTopic,
+    required String latestActivity,
+    required int summarizedSegmentCount,
+  }) async {
+    await _db.insert(
+      'course_summaries',
+      {
+        'course_id': courseId,
+        'overall_summary': overallSummary,
+        'latest_topic': latestTopic,
+        'latest_activity': latestActivity,
+        'summarized_count': summarizedSegmentCount,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: sqf.ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<CourseSectionRecord>> listCourseSections(int courseId) async {
+    final rows = await _db.query(
+      'course_sections',
+      where: 'course_id = ?',
+      whereArgs: [courseId],
+      orderBy: 'seq_order ASC, id ASC',
+    );
+    return rows.map(CourseSectionRecord.fromRow).toList();
+  }
+
+  Future<void> replaceCourseSections(
+    int courseId,
+    List<({int startIndex, int endIndex, String title, String summary})> sections,
+  ) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _db.transaction((txn) async {
+      await txn.delete('course_sections', where: 'course_id = ?', whereArgs: [courseId]);
+      for (var i = 0; i < sections.length; i++) {
+        final s = sections[i];
+        await txn.insert('course_sections', {
+          'course_id': courseId,
+          'seq_order': i,
+          'start_idx': s.startIndex,
+          'end_idx': s.endIndex,
+          'title': s.title,
+          'summary': s.summary,
+          'updated_at': now,
+        });
+      }
+    });
   }
 
   Future<void> close() => _db.close();

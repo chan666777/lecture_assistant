@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:record/record.dart';
 
 import '../asr/asr_engine.dart';
@@ -11,6 +13,7 @@ import '../asr/providers.dart';
 import '../audio/system_audio.dart';
 import '../data/database.dart';
 import '../data/library_files.dart';
+import '../llm/summarizer.dart';
 import '../llm/translator.dart';
 import 'app_logger.dart';
 import 'app_settings.dart';
@@ -45,16 +48,18 @@ class SessionInfo {
   Duration duration;
 }
 
-/// 一门课程的听课流程：音频采集 → ASR → 分句 → 翻译 → SQLite + 课堂笔记.md 自动保存。
-///
-/// 和 V3 一样：先建课程，进入课程后点「开始听课」；每次开始都会追加一段新的听课记录。
+/// 一门课程的听课流程：
+/// 音频采集 → ASR → 分句 → 批量修复式翻译（默认每 10 句，可随时手动提前翻译）
+/// → 每 5 分钟自动总结+自动分小节（可随时手动提前总结）→ SQLite + Markdown 保存。
 class SessionController extends ChangeNotifier {
   SessionController(
     this.settings, {
     required this.course,
     this.db,
     Translator? translator,
-  }) : translator = translator ?? Translator(settings) {
+    LectureSummarizer? summarizer,
+  })  : translator = translator ?? Translator(settings),
+        summarizer = summarizer ?? LectureSummarizer(settings) {
     _segmenter = Segmenter(onSentence: _addSegment);
     unawaited(_load());
   }
@@ -62,18 +67,22 @@ class SessionController extends ChangeNotifier {
   final AppSettings settings;
   final LectureDatabase? db;
   final Translator translator;
+  final LectureSummarizer summarizer;
   late final Segmenter _segmenter;
 
-  static const maxParallelTranslations = 2;
-
   CourseRecord course;
-
-  /// 从根目录到课程所在文件夹的路径
   List<FolderRecord> folderPath = const [];
 
   final List<Segment> segments = [];
   final Map<int, SessionInfo> sessions = {};
+  CourseSummaryRecord? summary;
+  List<CourseSectionRecord> sections = const [];
+
   bool loading = true;
+  bool summarizing = false;
+  String? summaryError;
+  bool translating = false;
+
   SessionStatus status = SessionStatus.idle;
   String partial = '';
   String? error;
@@ -90,9 +99,15 @@ class SessionController extends ChangeNotifier {
   StreamSubscription<Uint8List>? _audioSub;
   final _audioBuf = BytesBuilder(copy: false);
   Timer? _ticker;
+  Timer? _summaryTimer;
   Timer? _saveTimer;
-  final _queue = Queue<Segment>();
-  int _activeTranslations = 0;
+
+  /// 排队等待批量翻译的批次队列
+  final _batchQueue = Queue<List<Segment>>();
+
+  /// 尚未凑满一批（translateBatchSize）的待翻译句子
+  final List<Segment> _pendingBatch = [];
+
   int _nextId = 0;
   bool _disposed = false;
 
@@ -100,11 +115,8 @@ class SessionController extends ChangeNotifier {
   bool get isRunning => status == SessionStatus.running;
   bool get usesAudio => _engine?.needsAudio ?? false;
   bool get usingSystemAudio => _usingLoopback;
-
-  /// 本次听课已进行的时间
   Duration get elapsed => _clock.elapsed;
 
-  /// 课程累计听课时长
   Duration get totalDuration {
     var total = Duration.zero;
     for (final e in sessions.entries) {
@@ -122,12 +134,32 @@ class SessionController extends ChangeNotifier {
         course.glossary,
       ].map((g) => g.trim()).where((g) => g.isNotEmpty).join('\n');
 
+  /// 当前所有尚未翻译完成（waiting / skipped / failed 且不在翻译中）的句子数。
+  int get untranslatedCount => segments
+      .where((s) =>
+          s.state == TranslationState.waiting ||
+          s.state == TranslationState.skipped ||
+          s.state == TranslationState.failed)
+      .length;
+
+  /// 当前最新小节（供翻译提示词使用）。
+  String get latestSectionBrief {
+    if (sections.isEmpty) return '';
+    final last = sections.last;
+    return '「${last.title}」：${last.summary}';
+  }
+
   void _notify() {
     if (!_disposed) notifyListeners();
   }
 
   void clearError() {
     error = null;
+    _notify();
+  }
+
+  void clearSummaryError() {
+    summaryError = null;
     _notify();
   }
 
@@ -147,13 +179,13 @@ class SessionController extends ChangeNotifier {
               (e) => e.name == r.state,
               orElse: () => r.zh.isNotEmpty ? TranslationState.done : TranslationState.skipped,
             );
-          // 上次中途退出时还没翻完的句子，标记为失败以便一键补翻
-          if (seg.state == TranslationState.waiting || seg.state == TranslationState.translating) {
-            seg.state = seg.zh.isEmpty ? TranslationState.failed : TranslationState.done;
-            if (seg.state == TranslationState.failed) seg.error = '上次未完成翻译';
+          if (seg.state == TranslationState.translating) {
+            seg.state = seg.zh.isEmpty ? TranslationState.waiting : TranslationState.done;
           }
           segments.add(seg);
         }
+        summary = await database.getCourseSummary(course.id);
+        sections = await database.listCourseSections(course.id);
         notesDir = await LibraryFiles.courseDirPath(settings, database, course);
       } catch (e) {
         error = '读取课程记录失败：$e';
@@ -163,7 +195,6 @@ class SessionController extends ChangeNotifier {
     _notify();
   }
 
-  /// 课程名 / 术语表 / 所在文件夹修改后刷新。
   Future<void> reloadCourseInfo() async {
     final database = db;
     if (database == null) return;
@@ -193,7 +224,6 @@ class SessionController extends ChangeNotifier {
     status = SessionStatus.connecting;
     _notify();
 
-    // 先建好这次听课的记录，保证识别结果一到就能写进数据库
     final startedAt = DateTime.now();
     int sessionKey;
     try {
@@ -234,14 +264,29 @@ class SessionController extends ChangeNotifier {
     status = SessionStatus.running;
     AppLogger.log('SESSION', '开始听课：${course.name}，识别=${provider.label}');
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _notify());
+    _startSummaryTimer();
     _notify();
+  }
+
+  void _startSummaryTimer() {
+    _summaryTimer?.cancel();
+    final mins = settings.autoSummaryMinutes;
+    if (mins <= 0) return;
+    _summaryTimer = Timer.periodic(Duration(minutes: mins), (_) {
+      if (_disposed || !isRunning || summarizing || !settings.llmConfigured) return;
+      final lastCount = summary?.summarizedSegmentCount ?? 0;
+      if (segments.length > lastCount) {
+        AppLogger.log('SUMMARY', '触发定时自动总结（每 $mins 分钟，当前 ${segments.length} 句）');
+        unawaited(summarizeNow());
+      }
+    });
   }
 
   Future<void> _startAudio(AsrEngine engine) async {
     final useLoopback =
         settings.audioSource == AudioSource.systemAudio && SystemAudioCapture.isSupported;
     _usingLoopback = useLoopback;
-    final chunkBytes = engine.sampleRate * 2 ~/ 10; // 每 100ms 发一次
+    final chunkBytes = engine.sampleRate * 2 ~/ 10;
 
     void onData(Uint8List data) {
       _updateLevel(data);
@@ -318,11 +363,14 @@ class SessionController extends ChangeNotifier {
     await _discardEmptySession();
     _currentSession = null;
     status = SessionStatus.idle;
+    // 停止听课时，若有凑不够一整批的尾句，自动发一次翻译收尾
+    if (settings.llmConfigured && _pendingBatch.isNotEmpty) {
+      _enqueuePendingBatch();
+    }
     _notify();
     await exportNotes();
   }
 
-  /// 这次听课一句都没识别到，就不留空记录。
   Future<void> _discardEmptySession() async {
     final key = _currentSession;
     if (key == null || segments.any((s) => s.sessionKey == key)) return;
@@ -337,6 +385,7 @@ class SessionController extends ChangeNotifier {
 
   Future<void> _teardown() async {
     _ticker?.cancel();
+    _summaryTimer?.cancel();
     _clock.stop();
     final audioSub = _audioSub;
     _audioSub = null;
@@ -378,19 +427,152 @@ class SessionController extends ChangeNotifier {
     _notify();
   }
 
-  // ---------------------------------------------------------------- 句子与翻译
+  // ---------------------------------------------------------------- 句子与批量翻译
   void _addSegment(String ja) {
     final key = _currentSession;
     if (key == null) return;
     final seg = Segment(_nextId++, ja, _clock.elapsed, sessionKey: key);
     segments.add(seg);
     if (settings.llmConfigured) {
-      _queue.add(seg);
-      _pump();
+      seg.state = TranslationState.waiting;
+      _pendingBatch.add(seg);
+      if (_pendingBatch.length >= settings.translateBatchSize) {
+        _enqueuePendingBatch();
+      }
     } else {
       seg.state = TranslationState.skipped;
     }
     unawaited(_persistNewSegment(seg));
+    _scheduleExport();
+    _notify();
+  }
+
+  void _enqueuePendingBatch() {
+    if (_pendingBatch.isEmpty) return;
+    final batch = List<Segment>.from(_pendingBatch);
+    _pendingBatch.clear();
+    _batchQueue.add(batch);
+    _pumpBatches();
+  }
+
+  /// 手动立即翻译所有尚未翻译 / 攒批中 / 失败的句子。
+  void translatePendingNow() {
+    if (!settings.llmConfigured) {
+      error = '请先在「设置」里填写翻译大模型 API Key';
+      _notify();
+      return;
+    }
+    _pendingBatch.clear();
+    final queued = _batchQueue.expand((b) => b).toSet();
+    final todo = segments
+        .where((s) =>
+            !queued.contains(s) &&
+            (s.state == TranslationState.waiting ||
+                s.state == TranslationState.skipped ||
+                s.state == TranslationState.failed))
+        .toList();
+    if (todo.isEmpty) return;
+
+    final batchSize = settings.translateBatchSize;
+    for (var i = 0; i < todo.length; i += batchSize) {
+      final chunk = todo.sublist(i, math.min(i + batchSize, todo.length));
+      for (final s in chunk) {
+        s
+          ..zh = ''
+          ..error = null
+          ..state = TranslationState.waiting;
+      }
+      _batchQueue.add(chunk);
+    }
+    _pumpBatches();
+    _notify();
+  }
+
+  void retry(Segment seg) {
+    if (!settings.llmConfigured) return;
+    _pendingBatch.remove(seg);
+    seg
+      ..zh = ''
+      ..error = null
+      ..state = TranslationState.waiting;
+    _batchQueue.add([seg]);
+    _pumpBatches();
+    _notify();
+  }
+
+  void _pumpBatches() {
+    if (translating || _batchQueue.isEmpty) return;
+    final batch = _batchQueue.removeFirst();
+    translating = true;
+    _translateBatch(batch).whenComplete(() {
+      translating = false;
+      _notify();
+      _pumpBatches();
+    });
+  }
+
+  Future<void> _translateBatch(List<Segment> batch) async {
+    if (batch.isEmpty) return;
+    final firstIdx = segments.indexOf(batch.first);
+    final ctxCount = settings.translateContextCount;
+    final context = (firstIdx > 0 && ctxCount > 0)
+        ? segments
+            .sublist(math.max(0, firstIdx - ctxCount), firstIdx)
+            .map((s) => s.ja)
+            .toList()
+        : const <String>[];
+
+    for (final s in batch) {
+      s.state = TranslationState.translating;
+      s.error = null;
+    }
+    _notify();
+
+    AppLogger.log(
+      'TRANSLATE',
+      '开始批量翻译 ${batch.length} 句（前文 ${context.length} 句，有总结=${summary != null}）',
+    );
+
+    try {
+      Map<int, String> lastMap = const {};
+      await for (final map in translator.translateBatch(
+        sentences: batch.map((s) => s.ja).toList(),
+        context: context,
+        glossaryOverride: effectiveGlossary,
+        overallSummary: summary?.overallSummary ?? '',
+        sectionSummary: latestSectionBrief,
+      )) {
+        if (_disposed) return;
+        lastMap = map;
+        map.forEach((idx, zh) {
+          if (idx >= 0 && idx < batch.length) {
+            batch[idx].zh = zh;
+          }
+        });
+        _notify();
+      }
+
+      for (var i = 0; i < batch.length; i++) {
+        final s = batch[i];
+        final zh = (lastMap[i] ?? s.zh).trim();
+        if (zh.isNotEmpty) {
+          s.zh = zh;
+          s.state = TranslationState.done;
+        } else {
+          s.state = TranslationState.failed;
+          s.error = '模型未返回该句译文';
+        }
+        unawaited(_persistSegmentUpdate(s));
+      }
+    } catch (e) {
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      AppLogger.log('TRANSLATE', '批量翻译失败：$msg');
+      for (final s in batch) {
+        s.state = TranslationState.failed;
+        s.error = msg;
+        unawaited(_persistSegmentUpdate(s));
+      }
+    }
     _scheduleExport();
     _notify();
   }
@@ -408,7 +590,6 @@ class SessionController extends ChangeNotifier {
         state: seg.state.name,
       );
       await database.updateSessionDuration(seg.sessionKey, _clock.elapsed);
-      // 插入期间译文可能已经完成，补写一次
       if (seg.state != TranslationState.waiting) await _persistSegmentUpdate(seg);
     } catch (e) {
       debugPrint('写入句子失败：$e');
@@ -425,67 +606,100 @@ class SessionController extends ChangeNotifier {
     }
   }
 
-  void retry(Segment seg) {
-    if (!settings.llmConfigured) return;
-    seg
-      ..zh = ''
-      ..error = null
-      ..state = TranslationState.waiting;
-    _queue.add(seg);
-    _pump();
-    _notify();
-  }
-
-  /// 补翻所有未翻译 / 失败的句子（例如刚配置好翻译模型时）。
-  void translateMissing() {
-    for (final s in segments) {
-      if (s.state == TranslationState.skipped || s.state == TranslationState.failed) retry(s);
+  // ---------------------------------------------------------------- 自动 / 手动课堂总结 & 分小节
+  Future<void> summarizeNow() async {
+    if (summarizing) return;
+    if (!settings.llmConfigured) {
+      summaryError = '请先在「设置」里填写大模型 API Key';
+      _notify();
+      return;
     }
-  }
-
-  int get missingTranslations => segments
-      .where((s) => s.state == TranslationState.skipped || s.state == TranslationState.failed)
-      .length;
-
-  void _pump() {
-    while (_activeTranslations < maxParallelTranslations && _queue.isNotEmpty) {
-      final seg = _queue.removeFirst();
-      _activeTranslations++;
-      _translate(seg).whenComplete(() {
-        _activeTranslations--;
-        _pump();
-      });
+    if (segments.isEmpty) {
+      summaryError = '当前还没有课堂转写内容，无法总结';
+      _notify();
+      return;
     }
-  }
 
-  Future<void> _translate(Segment seg) async {
-    final idx = segments.indexOf(seg);
-    final context = segments
-        .sublist(math.max(0, idx - 3), math.max(0, idx))
-        .map((s) => s.ja)
-        .toList();
-    seg.state = TranslationState.translating;
+    summarizing = true;
+    summaryError = null;
     _notify();
+
     try {
-      await for (final chunk in translator.translate(
-        text: seg.ja,
-        context: context,
-        glossaryOverride: effectiveGlossary,
-      )) {
-        if (_disposed) return;
-        seg.zh += chunk;
-        _notify();
+      final snapshot = segments.map((s) => (ja: s.ja, zh: s.zh)).toList();
+      final result = await summarizer.summarize(
+        courseName: course.name,
+        segments: snapshot,
+        previousSummary: summary,
+        previousSections: sections,
+      );
+
+      final now = DateTime.now();
+      final newSummary = CourseSummaryRecord(
+        courseId: course.id,
+        overallSummary: result.overallSummary,
+        latestTopic: result.latestTopic,
+        latestActivity: result.latestActivity,
+        summarizedSegmentCount: snapshot.length,
+        updatedAt: now,
+      );
+      final newSections = [
+        for (var i = 0; i < result.sections.length; i++)
+          CourseSectionRecord(
+            id: i + 1,
+            courseId: course.id,
+            seqOrder: i,
+            startIndex: result.sections[i].startIndex,
+            endIndex: result.sections[i].endIndex,
+            title: result.sections[i].title,
+            summary: result.sections[i].summary,
+            updatedAt: now,
+          ),
+      ];
+
+      summary = newSummary;
+      sections = newSections;
+
+      if (db != null) {
+        await db!.upsertCourseSummary(
+          courseId: course.id,
+          overallSummary: newSummary.overallSummary,
+          latestTopic: newSummary.latestTopic,
+          latestActivity: newSummary.latestActivity,
+          summarizedSegmentCount: newSummary.summarizedSegmentCount,
+        );
+        await db!.replaceCourseSections(course.id, result.sections);
       }
-      seg.zh = seg.zh.trim();
-      seg.state = TranslationState.done;
+
+      AppLogger.log(
+        'SUMMARY',
+        '总结完成：覆盖 ${snapshot.length} 句，划分 ${newSections.length} 个小节',
+      );
+      await _exportSummaryFile();
+      await exportNotes();
     } catch (e) {
-      seg.state = TranslationState.failed;
-      seg.error = e.toString().replaceFirst('Exception: ', '');
-      AppLogger.log('TRANSLATE', '翻译失败：${seg.error}');
+      summaryError = e.toString().replaceFirst('Exception: ', '');
+      AppLogger.log('SUMMARY', '总结失败：$summaryError');
+    } finally {
+      summarizing = false;
+      _notify();
     }
-    unawaited(_persistSegmentUpdate(seg));
-    _scheduleExport();
-    _notify();
+  }
+
+  Future<void> _exportSummaryFile() async {
+    final database = db;
+    if (database == null) return;
+    try {
+      notesDir ??= await LibraryFiles.courseDirPath(settings, database, course);
+      await Directory(notesDir!).create(recursive: true);
+      final md = LectureSummarizer.toSummaryMarkdown(
+        courseName: course.name,
+        summary: summary,
+        sections: sections,
+      );
+      await File(p.join(notesDir!, '课堂总结.md')).writeAsString(md);
+    } catch (e) {
+      debugPrint('写入课堂总结.md失败：$e');
+    }
   }
 
   // ---------------------------------------------------------------- 导出 课堂笔记.md
@@ -502,11 +716,18 @@ class SessionController extends ChangeNotifier {
     return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
   }
 
-  /// 第几次听课（从 1 开始）
   int sessionOrdinal(int key) {
     final keys = sessions.keys.toList()
       ..sort((a, b) => sessions[a]!.startedAt.compareTo(sessions[b]!.startedAt));
     return keys.indexOf(key) + 1;
+  }
+
+  /// 查找从某个句子下标开始的小节（用于在列表和导出中展示小标题）。
+  CourseSectionRecord? sectionStartingAt(int index) {
+    for (final sec in sections) {
+      if (sec.startIndex == index) return sec;
+    }
+    return null;
   }
 
   String toMarkdown() {
@@ -514,13 +735,22 @@ class SessionController extends ChangeNotifier {
     if (folderPath.isNotEmpty) b.writeln('> 位置：${folderPath.map((f) => f.name).join(' / ')}');
     b.writeln('> 创建时间：${formatDateTime(course.createdAt)}');
     b.writeln('> 累计听课：${sessions.length} 次，${formatTime(totalDuration)}，${segments.length} 句\n');
+    if (summary != null && summary!.overallSummary.isNotEmpty) {
+      b.writeln('## 课堂整体总结\n\n${summary!.overallSummary}\n');
+    }
     int? lastKey;
-    for (final s in segments) {
+    for (var i = 0; i < segments.length; i++) {
+      final s = segments[i];
       if (s.sessionKey != lastKey) {
         lastKey = s.sessionKey;
         final info = sessions[s.sessionKey];
         b.writeln('## 第 ${sessionOrdinal(s.sessionKey)} 次听课'
             '${info == null ? '' : ' · ${formatDateTime(info.startedAt)}'}\n');
+      }
+      final sec = sectionStartingAt(i);
+      if (sec != null) {
+        b.writeln('### ${sec.title}\n');
+        if (sec.summary.isNotEmpty) b.writeln('> 小节总结：${sec.summary}\n');
       }
       b.writeln('**[${formatTime(s.time)}]** ${s.ja}  ');
       if (s.zh.isNotEmpty) b.writeln(s.zh);
@@ -549,9 +779,11 @@ class SessionController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _saveTimer?.cancel();
+    _summaryTimer?.cancel();
     _segmenter.dispose();
     unawaited(_teardown().then((_) => _recorder?.dispose()));
     translator.dispose();
+    summarizer.dispose();
     super.dispose();
   }
 }

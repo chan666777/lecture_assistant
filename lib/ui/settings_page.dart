@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
 
+import '../agent/codex_agent.dart';
 import '../asr/apple_speech_engine.dart';
 import '../asr/model_manager.dart';
 import '../asr/windows_live_captions_engine.dart';
@@ -22,6 +23,7 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   List<InputDevice> _devices = const [];
   int _llmFormVersion = 0;
+  int _compactFormVersion = 0;
   bool _testing = false;
   String? _testResult;
   bool _testOk = false;
@@ -31,6 +33,8 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _downloading = false;
   ModelDownloadProgress? _downloadProgress;
   String? _downloadError;
+  String? _codexVersion;
+  bool _checkingCodex = false;
 
   AppSettings get s => widget.settings;
 
@@ -39,6 +43,17 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     _loadDevices();
     _checkLocalModel();
+    if (CodexAgentController.isSupported) _checkCodex();
+  }
+
+  Future<void> _checkCodex() async {
+    setState(() => _checkingCodex = true);
+    final v = await CodexAgentController.detectVersion(executable: s.codexExecutable);
+    if (!mounted) return;
+    setState(() {
+      _codexVersion = v;
+      _checkingCodex = false;
+    });
   }
 
   Future<void> _loadDevices() async {
@@ -310,6 +325,75 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                   ],
 
+                  const _Section('批量翻译与自动总结策略'),
+                  DropdownButtonFormField<int>(
+                    key: ValueKey('batch-${s.translateBatchSize}'),
+                    initialValue: const [1, 3, 5, 8, 10, 15, 20].contains(s.translateBatchSize)
+                        ? s.translateBatchSize
+                        : 10,
+                    decoration: const InputDecoration(
+                      labelText: '每几句自动翻译一次（默认每 10 句，也可随时手动点「立即翻译」）',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 1, child: Text('每 1 句（逐句即时翻译）')),
+                      DropdownMenuItem(value: 3, child: Text('每 3 句')),
+                      DropdownMenuItem(value: 5, child: Text('每 5 句')),
+                      DropdownMenuItem(value: 8, child: Text('每 8 句')),
+                      DropdownMenuItem(value: 10, child: Text('每 10 句（推荐・省费且更易修复 ASR 错字）')),
+                      DropdownMenuItem(value: 15, child: Text('每 15 句')),
+                      DropdownMenuItem(value: 20, child: Text('每 20 句')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) s.translateBatchSize = v;
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<int>(
+                    key: ValueKey('ctx-${s.translateContextCount}'),
+                    initialValue: const [0, 2, 4, 6, 8, 10].contains(s.translateContextCount)
+                        ? s.translateContextCount
+                        : 4,
+                    decoration: const InputDecoration(
+                      labelText: '翻译时额外携带的前文句数（默认前 4 句）',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 0, child: Text('0 句（不带前文）')),
+                      DropdownMenuItem(value: 2, child: Text('前 2 句')),
+                      DropdownMenuItem(value: 4, child: Text('前 4 句（推荐）')),
+                      DropdownMenuItem(value: 6, child: Text('前 6 句')),
+                      DropdownMenuItem(value: 8, child: Text('前 8 句')),
+                      DropdownMenuItem(value: 10, child: Text('前 10 句')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) s.translateContextCount = v;
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<int>(
+                    key: ValueKey('sum-${s.autoSummaryMinutes}'),
+                    initialValue: const [0, 3, 5, 10, 15].contains(s.autoSummaryMinutes)
+                        ? s.autoSummaryMinutes
+                        : 5,
+                    decoration: const InputDecoration(
+                      labelText: '听课期间自动总结与分小节间隔（默认每 5 分钟）',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 0, child: Text('关闭自动总结（仅手动点击）')),
+                      DropdownMenuItem(value: 3, child: Text('每 3 分钟')),
+                      DropdownMenuItem(value: 5, child: Text('每 5 分钟（推荐）')),
+                      DropdownMenuItem(value: 10, child: Text('每 10 分钟')),
+                      DropdownMenuItem(value: 15, child: Text('每 15 分钟')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) s.autoSummaryMinutes = v;
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  Text('翻译提示词会自动带上「课堂 100 字总结 + 当前小节总结 + 术语表 + 前文句数」，让模型先修复 ASR 错字再翻译。', style: hintStyle),
+
                   const _Section('笔记保存位置'),
                   _Field(
                     key: const ValueKey('export-root'),
@@ -320,6 +404,109 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                   const SizedBox(height: 4),
                   Text('你在首页创建的文件夹和课程会同步镜像到此目录下，每门课生成一份 课堂笔记.md。', style: hintStyle),
+
+                  const _Section('AI 课堂助教'),
+                  DropdownButtonFormField<AgentBackend>(
+                    key: ValueKey('agent-backend-${s.agentBackend.name}'),
+                    initialValue: s.agentBackend == AgentBackend.localCodex &&
+                            !CodexAgentController.isCodexSupported
+                        ? AgentBackend.llmApi
+                        : s.agentBackend,
+                    decoration: const InputDecoration(labelText: '助教后端', border: OutlineInputBorder()),
+                    items: [
+                      for (final b in AgentBackend.values)
+                        if (b != AgentBackend.localCodex || CodexAgentController.isCodexSupported)
+                          DropdownMenuItem(value: b, child: Text(b.label)),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) s.agentBackend = v;
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    s.agentBackend == AgentBackend.localCodex
+                        ? '使用本机 Codex CLI 回答，不消耗额外 API Key 费用（仅电脑端可用）。'
+                        : '直接复用上方配置的 DeepSeek / OpenAI / Gemini 等大模型 API，秒级流式输出，电脑和手机三端通用。',
+                    style: hintStyle,
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text('自动压缩上下文阈值：', style: Theme.of(context).textTheme.bodyMedium),
+                      for (final k in const [64, 128, 300, 700, 1000])
+                        ChoiceChip(
+                          label: Text('${k}k'),
+                          selected: s.agentCompactThresholdK == k,
+                          onSelected: (_) {
+                            s.agentCompactThresholdK = k;
+                            setState(() => _compactFormVersion++);
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  _Field(
+                    key: ValueKey('compact-k-$_compactFormVersion'),
+                    label: '自定义压缩阈值（单位：k tokens，默认 700 即 700k）',
+                    initial: '${s.agentCompactThresholdK}',
+                    hint: '8 ~ 2000',
+                    onChanged: (v) {
+                      final parsed = int.tryParse(v.trim());
+                      if (parsed != null && parsed >= 8) {
+                        s.agentCompactThresholdK = parsed;
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 4),
+                  Text('当助教对话+工具读取的上下文达到此阈值时，会自动把早期对话总结压缩为精简记忆，防止上下文撑爆。', style: hintStyle),
+
+                  if (CodexAgentController.isCodexSupported &&
+                      s.agentBackend == AgentBackend.localCodex) ...[
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Icon(
+                          _codexVersion != null ? Icons.check_circle : Icons.info_outline,
+                          size: 18,
+                          color: _codexVersion != null ? Colors.green : cs.outline,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _checkingCodex
+                                ? '正在检测本机 Codex CLI…'
+                                : _codexVersion != null
+                                    ? '已检测到：$_codexVersion'
+                                    : '未检测到 codex 命令（请确认已安装并登录 Codex CLI）',
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _checkingCodex ? null : _checkCodex,
+                          child: const Text('重新检测'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    _Field(
+                      key: const ValueKey('codex-model'),
+                      label: '指定 Codex 模型（留空使用账号默认模型）',
+                      initial: s.codexModel,
+                      hint: '例如留空自动使用默认模型',
+                      onChanged: (v) => s.codexModel = v,
+                    ),
+                    const SizedBox(height: 4),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('忽略 ~/.codex/config.toml 中的旧配置'),
+                      subtitle: Text('推荐开启，可避免本地 config.toml 里失效的模型名或 MCP 报错影响使用', style: hintStyle),
+                      value: s.codexIgnoreUserConfig,
+                      onChanged: (v) => s.codexIgnoreUserConfig = v,
+                    ),
+                  ],
 
                   const _Section('全局术语表'),
                   _Field(
@@ -463,8 +650,8 @@ class _SettingsPageState extends State<SettingsPage> {
           '直接调用 Windows 11 自带「实时字幕」（Win+Ctrl+L）：完全离线免费、无需下载大模型，'
               '既能识别电脑网课声音也能识别麦克风（在系统实时字幕右上角齿轮中开启「包含麦克风音频」并选择日语）。',
         AsrProvider.appleSpeech =>
-          '直接调用 iOS 系统自带的苹果日语语音识别（SFSpeechRecognizer）：优先本机离线识别、免费免下载模型，'
-              '支持课程术语表增强，自动分段续听不受单次 1 分钟限制，遇到逗号或停顿 1 秒即提交翻译。',
+          'iOS 26+ 自动调用苹果新一代 SpeechAnalyzer（与系统「实时字幕/备忘录」同源的端侧神经网络引擎，'
+              '准确率大幅提升、无 1 分钟限制、完全离线免费）；旧版 iOS 自动回退 SFSpeechRecognizer。',
         AsrProvider.localSherpa => '使用 sherpa-onnx 在本机离线识别日语（SenseVoice int8 + Silero VAD），无需联网、零费用。',
         AsrProvider.soniox => '日语识别准确、延迟低，适合课堂实时字幕（推荐）。soniox.com 注册获取 Key。',
         AsrProvider.deepgram => '延迟很低，日语使用 nova-3 模型。deepgram.com 注册获取 Key。',

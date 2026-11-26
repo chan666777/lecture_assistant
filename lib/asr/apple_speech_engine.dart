@@ -276,6 +276,18 @@ class AppleSpeechAsrEngine extends AsrEngine {
             AppLogger.log('APPLE_ASR', '就绪，模式：$value');
           case 'log':
             AppLogger.log('APPLE_NATIVE', value);
+          // iOS 26+ SpeechAnalyzer 原生流式事件（直接区分 volatile 预览与 isFinal 确定句）
+          case 'partial':
+            emit(AsrPartial(normalizeLiveCaption(value)));
+          case 'final':
+            final cleaned = normalizeLiveCaption(value);
+            if (cleaned.isNotEmpty) {
+              AppLogger.log('APPLE_ASR', '确定句(${cleaned.length}字)：${_preview(cleaned)}');
+              emit(AsrFinal(cleaned));
+              emit(const AsrEndpoint());
+            }
+            emit(const AsrPartial(''));
+          // iOS < 26 旧版 SFSpeechRecognizer 回退事件
           case 'text':
             final (sentences, tail) = _tracker.update(value);
             for (final s in sentences) {
