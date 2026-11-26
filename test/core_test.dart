@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:lecture_assistant/asr/apple_speech_engine.dart';
 import 'package:lecture_assistant/asr/asr_engine.dart';
 import 'package:lecture_assistant/asr/windows_live_captions_engine.dart';
 import 'package:lecture_assistant/core/segmenter.dart';
@@ -191,6 +192,62 @@ void main() {
         ['晴れです。'],
         '',
       );
+    });
+  });
+
+  group('AppleTranscriptTracker', () {
+    test('does not duplicate when Apple retroactively edits commas or prefix words', () {
+      final tracker = AppleTranscriptTracker();
+      final t0 = DateTime(2026, 11, 26, 10, 9, 0);
+      final emitted = <String>[];
+
+      void feed(String text, int ms) {
+        final (sentences, _) = tracker.update(text, now: t0.add(Duration(milliseconds: ms)));
+        emitted.addAll(sentences);
+      }
+
+      // 回放真实 iPhone 日志中的连续改写序列
+      feed('小説だったりね', 1000);
+      feed('小説だったり、', 1500);
+      feed('小説だったり、投稿だったりで', 2000);
+      feed('小説だったり投稿だったりで考えられている。', 3000);
+      feed('小説だったり、投稿だったりで考えられている。', 3500);
+      expect(emitted, isEmpty); // 末尾刚出现句号、仍在变化中，不提前提交
+
+      // 下一句开始后，前一句稳定提交一次
+      feed('小説だったり投稿だったりで考えられている。リアルっていうのはある限定された範囲', 4500);
+      expect(emitted, ['小説だったり投稿だったりで考えられている。']);
+
+      // 苹果突然把前文改成「携帯小説だったりね。投稿だったりで…」，绝不能重复提交
+      feed('携帯小説だったりね。投稿だったりで考えられている。リアルっていうのはある限定された範囲が通用するものなんですよ。', 5500);
+      expect(emitted, ['小説だったり投稿だったりで考えられている。']);
+
+      // 再说下一句，才提交第二句
+      feed('携帯小説だったりね。投稿だったりで考えられている。リアルっていうのはある限定された範囲が通用するものなんですよ。はいだから本当かどうか', 6500);
+      expect(emitted, [
+        '小説だったり投稿だったりで考えられている。',
+        'リアルっていうのはある限定された範囲が通用するものなんですよ。',
+      ]);
+
+      // 停顿超过 1.2s 后提交尾句
+      expect(tracker.checkIdle(now: t0.add(const Duration(milliseconds: 7800))), 'はいだから本当かどうか');
+    });
+
+    test('splits very long clause on stable comma only after following text appears', () {
+      final tracker = AppleTranscriptTracker(minCommaClauseLength: 15);
+      final t0 = DateTime(2026, 11, 26, 10, 9, 0);
+      final (s1, _) = tracker.update(
+        '突き止めるとかほんとに証拠を集めてとかって言うわけじゃなくて、',
+        now: t0,
+      );
+      expect(s1, isEmpty); // 逗号后还没有后续词，不急着切
+
+      final (s2, tail) = tracker.update(
+        '突き止めるとかほんとに証拠を集めてとかって言うわけじゃなくて、なんかすごい悲しい話だったね',
+        now: t0.add(const Duration(milliseconds: 500)),
+      );
+      expect(s2, ['突き止めるとかほんとに証拠を集めてとかって言うわけじゃなくて、']);
+      expect(tail, 'なんかすごい悲しい話だったね');
     });
   });
 }

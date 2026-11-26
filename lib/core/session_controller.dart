@@ -405,6 +405,7 @@ class SessionController extends ChangeNotifier {
         zh: seg.zh,
         state: seg.state.name,
       );
+      await database.updateSessionDuration(seg.sessionKey, _clock.elapsed);
       // 插入期间译文可能已经完成，补写一次
       if (seg.state != TranslationState.waiting) await _persistSegmentUpdate(seg);
     } catch (e) {
