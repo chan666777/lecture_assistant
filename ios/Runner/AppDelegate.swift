@@ -196,11 +196,14 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     let inputFormat = inputNode.outputFormat(forBus: 0)
 
     // 优先考虑与硬件麦克风最接近的兼容格式，减少重采样失真
-    let preferredFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
+    var resolvedFormat = await SpeechAnalyzer.bestAvailableAudioFormat(
       compatibleWith: [transcriber],
       considering: inputFormat
     )
-    guard let targetFormat = preferredFormat ?? (await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])) else {
+    if resolvedFormat == nil {
+      resolvedFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+    }
+    guard let targetFormat = resolvedFormat else {
       throw NSError(domain: "AppleSpeech", code: 11, userInfo: [
         NSLocalizedDescriptionKey: "未找到兼容 SpeechAnalyzer 的音频格式"
       ])
