@@ -254,6 +254,7 @@ class AppleSpeechAsrEngine extends AsrEngine {
   StreamSubscription<dynamic>? _sub;
   Timer? _idleTimer;
   bool _closing = false;
+  String _lastModernPartial = '';
 
   @override
   bool get needsAudio => false;
@@ -265,6 +266,7 @@ class AppleSpeechAsrEngine extends AsrEngine {
     }
 
     _tracker.reset();
+    _lastModernPartial = '';
     AppLogger.log('APPLE_ASR', '准备启动苹果自带语音识别，术语提示 ${terms.length} 条');
     _sub = _events.receiveBroadcastStream().listen(
       (raw) {
@@ -278,9 +280,12 @@ class AppleSpeechAsrEngine extends AsrEngine {
             AppLogger.log('APPLE_NATIVE', value);
           // iOS 26+ SpeechAnalyzer 原生流式事件（直接区分 volatile 预览与 isFinal 确定句）
           case 'partial':
-            emit(AsrPartial(normalizeLiveCaption(value)));
+            final cleanedPartial = normalizeLiveCaption(value);
+            _lastModernPartial = cleanedPartial;
+            emit(AsrPartial(cleanedPartial));
           case 'final':
             final cleaned = normalizeLiveCaption(value);
+            _lastModernPartial = '';
             if (cleaned.isNotEmpty) {
               AppLogger.log('APPLE_ASR', '确定句(${cleaned.length}字)：${_preview(cleaned)}');
               emit(AsrFinal(cleaned));
@@ -361,6 +366,12 @@ class AppleSpeechAsrEngine extends AsrEngine {
   Future<void> close() async {
     _closing = true;
     AppLogger.log('APPLE_ASR', '停止苹果语音识别');
+    if (_lastModernPartial.isNotEmpty && !_lastModernPartial.startsWith('正在准备')) {
+      AppLogger.log('APPLE_ASR', '停止时刷出未定稿(${_lastModernPartial.length}字)：${_preview(_lastModernPartial)}');
+      emit(AsrFinal(_lastModernPartial));
+      emit(const AsrEndpoint());
+      _lastModernPartial = '';
+    }
     final remaining = _tracker.finishSegment();
     for (final s in remaining) {
       emit(AsrFinal(s));
