@@ -7,10 +7,10 @@ import '../core/app_settings.dart';
 import '../core/segmenter.dart';
 
 /// 批量翻译流式解析器：按 `[1] 译文` 逐行提取对应编号（0-based）的译文。
-/// 也兼容模型偶尔输出 `1. 译文` 或 `1) 译文` 的格式。
+/// 也兼容模型偶尔输出 `1. 译文`、`1) 译文`、`（1）译文`、`【1】译文` 的格式。
 Map<int, String> parseBatchTranslations(String raw, int expectedCount) {
   final result = <int, String>{};
-  final linePattern = RegExp(r'^\s*(?:\[(\d+)\]|(\d+)[.、)）:：])\s*(.*)$');
+  final linePattern = RegExp(r'^\s*(?:[\[\【\(（](\d+)[\]\】\)）]|(\d+)[.、)）:：])\s*(.*)$');
   int? currentIdx;
 
   for (final rawLine in raw.split(RegExp(r'\r?\n'))) {
@@ -158,7 +158,7 @@ class Translator {
         ],
       });
 
-    final resp = await _client.send(req).timeout(const Duration(seconds: 45));
+    final resp = await _client.send(req).timeout(const Duration(seconds: 60));
     if (resp.statusCode != 200) {
       final body = await resp.stream.bytesToString();
       throw Exception('翻译接口返回 ${resp.statusCode}：'
@@ -169,7 +169,7 @@ class Translator {
     final lines = resp.stream
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .timeout(const Duration(seconds: 60));
+        .timeout(const Duration(seconds: 90));
 
     await for (final line in lines) {
       if (!line.startsWith('data:')) continue;

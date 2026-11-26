@@ -4,10 +4,13 @@ import 'package:lecture_assistant/agent/codex_agent.dart';
 import 'package:lecture_assistant/asr/apple_speech_engine.dart';
 import 'package:lecture_assistant/asr/asr_engine.dart';
 import 'package:lecture_assistant/asr/windows_live_captions_engine.dart';
+import 'package:lecture_assistant/core/app_settings.dart';
 import 'package:lecture_assistant/core/segmenter.dart';
+import 'package:lecture_assistant/core/session_controller.dart';
 import 'package:lecture_assistant/data/database.dart';
 import 'package:lecture_assistant/llm/summarizer.dart';
 import 'package:lecture_assistant/llm/translator.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   group('Segmenter', () {
@@ -484,6 +487,49 @@ void main() {
       expect(estimateTextTokens('価格弾力性 hello world'), greaterThan(5));
       expect(formatTokens(700000), '700k');
       expect(formatTokens(4250), '4.3k');
+    });
+
+    test('splitLatestFirstBatches prioritizes newest sentences and enforces char cap on 805 sentences', () {
+      final items = List.generate(805, (i) => i + 1);
+      final batches = splitLatestFirstBatches<int>(
+        items,
+        maxBatchSize: 10,
+        charLength: (_) => 30,
+      );
+      expect(batches.length, 81);
+      // 第一批是最新 10 句（796~805），批内按先后顺序排列
+      expect(batches.first, [796, 797, 798, 799, 800, 801, 802, 803, 804, 805]);
+      // 第二批是 786~795
+      expect(batches[1], [786, 787, 788, 789, 790, 791, 792, 793, 794, 795]);
+      // 最后一批是最老的 1~5
+      expect(batches.last, [1, 2, 3, 4, 5]);
+
+      // 验证超长句子会按 maxBatchChars 自动拆小批次，避免单批超时
+      final longBatches = splitLatestFirstBatches<String>(
+        List.generate(6, (i) => 'あ' * 1000),
+        maxBatchSize: 10,
+        charLength: (s) => s.length,
+        maxBatchChars: 2200,
+      );
+      expect(longBatches.length, 3);
+      expect(longBatches.every((b) => b.length == 2), isTrue);
+    });
+
+    test('Agent defaults to high thinking model and allows user override', () async {
+      SharedPreferences.setMockInitialValues({
+        'llm.baseUrl': 'https://api.deepseek.com/v1',
+        'llm.model': 'deepseek-chat',
+      });
+      final settings = await AppSettings.load();
+      expect(settings.agentThinkingLevel, AgentThinkingLevel.high);
+      expect(settings.effectiveAgentModel, 'deepseek-reasoner');
+
+      settings.agentThinkingLevel = AgentThinkingLevel.off;
+      expect(settings.effectiveAgentModel, 'deepseek-chat');
+
+      settings.agentThinkingLevel = AgentThinkingLevel.medium;
+      settings.agentModel = 'custom-thinking-v1';
+      expect(settings.effectiveAgentModel, 'custom-thinking-v1');
     });
   });
 }

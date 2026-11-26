@@ -233,6 +233,7 @@ class AgentChatMessage {
     required this.role,
     required this.text,
     required this.createdAt,
+    this.reasoning = '',
     this.isError = false,
     this.savedFileName,
     List<String>? toolLogs,
@@ -240,6 +241,7 @@ class AgentChatMessage {
 
   final ChatRole role;
   String text;
+  String reasoning;
   final DateTime createdAt;
   bool isError;
   String? savedFileName;
@@ -309,12 +311,12 @@ class CodexAgentController extends ChangeNotifier {
 
   String get backendSubtitle {
     if (activeBackend == AgentBackend.localCodex) {
-      return '本机 Codex · 上下文阈值 ${settings.agentCompactThresholdK}k';
+      return '本机 Codex · 阈值 ${settings.agentCompactThresholdK}k';
     }
     if (!settings.llmConfigured) {
-      return '未配置大模型 API（请先在设置里填写 DeepSeek 等 Key）';
+      return '未配置大模型 API（请在设置里填写 Key）';
     }
-    return '${settings.llmModel} · 上下文 ${formatTokens(currentContextTokens)} / ${settings.agentCompactThresholdK}k';
+    return '${settings.effectiveAgentModel} · ${settings.agentThinkingLevel.label} · ${formatTokens(currentContextTokens)}/${settings.agentCompactThresholdK}k';
   }
 
   void _notify() {
@@ -601,7 +603,9 @@ class CodexAgentController extends ChangeNotifier {
         await _compactHistory(reason: '工具调用后超过 ${settings.agentCompactThresholdK}k 阈值');
       }
 
-      statusText = round == 0 ? '正在连接 ${settings.llmModel}…' : '正在综合原文生成回答…';
+      statusText = round == 0
+          ? '正在连接 ${settings.effectiveAgentModel}（${settings.agentThinkingLevel.label}）…'
+          : '正在结合原文深度分析…';
       _notify();
 
       final stepResult = await _callLlmStep(
@@ -616,11 +620,12 @@ class CodexAgentController extends ChangeNotifier {
           statusText = null;
           _notify();
         },
-        onThinking: () {
+        onReasoningDelta: (delta) {
+          reply.reasoning += delta;
           if (reply.text.isEmpty) {
-            statusText = '模型正在深度思考…';
-            _notify();
+            statusText = '正在深度思考（${reply.reasoning.length} 字）…';
           }
+          _notify();
         },
       );
 
@@ -635,6 +640,8 @@ class CodexAgentController extends ChangeNotifier {
         turnMessages.add({
           'role': 'assistant',
           if (stepResult.text.isNotEmpty) 'content': stepResult.text,
+          // DeepSeek 等思考模型要求在同轮多步 tool_calls 中回传 reasoning_content
+          if (stepResult.reasoning.isNotEmpty) 'reasoning_content': stepResult.reasoning,
           'tool_calls': [
             for (final tc in stepResult.toolCalls)
               {
@@ -667,10 +674,13 @@ class CodexAgentController extends ChangeNotifier {
         continue;
       }
 
-      // 最终回复完成，把本轮全部消息（含工具记录）落入 _apiHistory
+      // 最终回复完成，把本轮消息落入 _apiHistory（跨轮对话去掉 reasoning_content 以符合 DeepSeek 规范并省 Token）
       if (stepResult.text.trim().isNotEmpty) {
         turnMessages.add({'role': 'assistant', 'content': stepResult.text.trim()});
-        _apiHistory.addAll(turnMessages);
+        for (final m in turnMessages) {
+          final cleaned = Map<String, dynamic>.from(m)..remove('reasoning_content');
+          _apiHistory.add(cleaned);
+        }
         // 回复完成后再次检查是否达到压缩阈值，方便下一轮轻装上阵
         if (_apiHistory.length >= 2 && currentContextTokens >= compactThresholdTokens) {
           await _compactHistory(reason: '超过 ${settings.agentCompactThresholdK}k 阈值');
@@ -682,25 +692,79 @@ class CodexAgentController extends ChangeNotifier {
     }
   }
 
-  Future<({String text, List<_AccumulatedToolCall> toolCalls, int? promptTokens})> _callLlmStep({
+  static bool _isStrictReasoningModel(String model) {
+    final m = model.toLowerCase();
+    return m.contains('reasoner') ||
+        m.startsWith('o1') ||
+        m.startsWith('o3') ||
+        m.startsWith('o4') ||
+        m.startsWith('gpt-5');
+  }
+
+  Map<String, dynamic> _buildLlmRequestBody({
     required List<Map<String, dynamic>> messages,
     required bool allowTools,
-    required void Function(String delta) onTextDelta,
-    required VoidCallback onThinking,
-  }) async {
-    final client = http.Client();
-    _httpClient = client;
+    required bool includeThinkingParams,
+  }) {
+    final model = settings.effectiveAgentModel;
+    final base = settings.llmBaseUrl.toLowerCase();
+    final level = settings.agentThinkingLevel;
+    final strictReasoning = _isStrictReasoningModel(model);
 
     final body = <String, dynamic>{
-      'model': settings.llmModel,
+      'model': model,
       'stream': true,
-      'temperature': 0.3,
+      if (!strictReasoning) 'temperature': 0.3,
       'messages': messages,
       if (allowTools) ...{
         'tools': agentToolSchemas,
         'tool_choice': 'auto',
       },
     };
+
+    if (includeThinkingParams && level.enabled) {
+      if (base.contains('deepseek')) {
+        // deepseek-reasoner 原生开启思考；若用户手动指定 deepseek-chat 但开启思考，传 thinking 开关
+        if (!model.toLowerCase().contains('reasoner')) {
+          body['thinking'] = {'type': 'enabled'};
+        }
+      } else if (base.contains('dashscope')) {
+        body['enable_thinking'] = true;
+        body['thinking_budget'] = switch (level) {
+          AgentThinkingLevel.high => 16384,
+          AgentThinkingLevel.medium => 8192,
+          AgentThinkingLevel.low => 2048,
+          AgentThinkingLevel.off => 0,
+        };
+      } else if (strictReasoning ||
+          base.contains('generativelanguage.googleapis.com') ||
+          base.contains('openrouter') ||
+          model.toLowerCase().contains('gemini-2.5') ||
+          model.toLowerCase().contains('gemini-3') ||
+          model.toLowerCase().contains('claude')) {
+        body['reasoning_effort'] = level.name;
+      }
+    }
+
+    return body;
+  }
+
+  Future<({String text, String reasoning, List<_AccumulatedToolCall> toolCalls, int? promptTokens})>
+      _callLlmStep({
+    required List<Map<String, dynamic>> messages,
+    required bool allowTools,
+    required void Function(String delta) onTextDelta,
+    required void Function(String delta) onReasoningDelta,
+    bool includeThinkingParams = true,
+  }) async {
+    final client = http.Client();
+    _httpClient = client;
+
+    final body = _buildLlmRequestBody(
+      messages: messages,
+      allowTools: allowTools,
+      includeThinkingParams: includeThinkingParams,
+    );
 
     final req = http.Request('POST', _llmEndpoint)
       ..headers.addAll({
@@ -709,21 +773,37 @@ class CodexAgentController extends ChangeNotifier {
       })
       ..body = jsonEncode(body);
 
-    final resp = await client.send(req).timeout(const Duration(seconds: 45));
+    final resp = await client.send(req).timeout(const Duration(seconds: 60));
     if (resp.statusCode != 200) {
       final errBody = await resp.stream.bytesToString();
+      // 若第三方兼容接口不支持 reasoning_effort / thinking 等扩展字段而返回 400，自动降级重试一次
+      final hasThinkingExtras = body.containsKey('reasoning_effort') ||
+          body.containsKey('thinking') ||
+          body.containsKey('enable_thinking');
+      if (resp.statusCode == 400 && includeThinkingParams && hasThinkingExtras) {
+        AppLogger.log('AGENT', '接口不支持思考扩展参数(400)，自动去掉扩展参数重试');
+        client.close();
+        return _callLlmStep(
+          messages: messages,
+          allowTools: allowTools,
+          onTextDelta: onTextDelta,
+          onReasoningDelta: onReasoningDelta,
+          includeThinkingParams: false,
+        );
+      }
       throw Exception('大模型接口返回 ${resp.statusCode}：'
           '${errBody.length > 260 ? errBody.substring(0, 260) : errBody}');
     }
 
     final textBuf = StringBuffer();
+    final reasoningBuf = StringBuffer();
     final toolCallsByIndex = <int, _AccumulatedToolCall>{};
     int? promptTokens;
 
     final lines = resp.stream
         .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .timeout(const Duration(seconds: 60));
+        .timeout(const Duration(seconds: 90));
 
     await for (final line in lines) {
       if (_disposed || _cancelled) break;
@@ -745,8 +825,11 @@ class CodexAgentController extends ChangeNotifier {
       final delta = choices.first['delta'];
       if (delta is! Map) continue;
 
-      final reasoning = delta['reasoning_content'];
-      if (reasoning is String && reasoning.isNotEmpty) onThinking();
+      final reasoning = delta['reasoning_content'] ?? delta['reasoning'];
+      if (reasoning is String && reasoning.isNotEmpty) {
+        reasoningBuf.write(reasoning);
+        onReasoningDelta(reasoning);
+      }
 
       final content = delta['content'];
       if (content is String && content.isNotEmpty) {
@@ -779,7 +862,12 @@ class CodexAgentController extends ChangeNotifier {
         if (toolCallsByIndex[k]!.name.isNotEmpty) toolCallsByIndex[k]!,
     ];
 
-    return (text: textBuf.toString(), toolCalls: calls, promptTokens: promptTokens);
+    return (
+      text: textBuf.toString(),
+      reasoning: reasoningBuf.toString(),
+      toolCalls: calls,
+      promptTokens: promptTokens,
+    );
   }
 
   // ---------------------------------------------------------------- 本机 Codex CLI

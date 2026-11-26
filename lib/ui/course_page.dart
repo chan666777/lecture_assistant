@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,9 +17,10 @@ import 'settings_page.dart';
 enum ViewMode { both, ja, zh, outline }
 
 /// 进入某门课程后的听课工作区：
-/// - 实时转写 + 批量修复式翻译（支持随时手动提前翻译）
-/// - 自动每 5 分钟 & 手动实时总结 + 自动分小节（小标题 + ≤100字总结，点击定位）
-/// - 内置防爆上下文 AI 助教（Markdown 渲染）
+/// - 响应式布局：手机端与桌面端独立优化，杜绝按钮拥挤和文字重叠；
+/// - 优先队列批量修复式翻译（最新优先、自动重试、一键重试全部失败句、随时暂停队列）；
+/// - 自动每 5 分钟 & 手动实时总结 + 自动分小节（小标题 + ≤100字总结，点击定位）；
+/// - 内置默认高思考模式的 AI 课堂助教（Markdown 渲染 + 思考过程折叠 + 按需调取日语原文）。
 class CoursePage extends StatefulWidget {
   const CoursePage({
     super.key,
@@ -80,7 +83,10 @@ class _CoursePageState extends State<CoursePage> {
     _scroll.addListener(() {
       if (!_scroll.hasClients) return;
       final p = _scroll.position;
-      _follow = p.pixels >= p.maxScrollExtent - 80;
+      final atBottom = p.pixels >= p.maxScrollExtent - 80;
+      if (atBottom != _follow) {
+        setState(() => _follow = atBottom);
+      }
     });
   }
 
@@ -88,6 +94,22 @@ class _CoursePageState extends State<CoursePage> {
     if (!_follow || _mode == ViewMode.outline) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) _scroll.jumpTo(_scroll.position.maxScrollExtent);
+    });
+  }
+
+  void _scrollToLatest() {
+    setState(() {
+      _follow = true;
+      _highlightSegment = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) {
+        _scroll.animateTo(
+          _scroll.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 280),
+          curve: Curves.easeOut,
+        );
+      }
     });
   }
 
@@ -132,12 +154,13 @@ class _CoursePageState extends State<CoursePage> {
 
   Future<void> _editCourseGlossary() async {
     final ctrl = TextEditingController(text: c.course.glossary);
+    final dialogW = math.min(460.0, MediaQuery.sizeOf(context).width * 0.86);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('「${c.course.name}」术语表'),
+        title: Text('「${c.course.name}」术语表', overflow: TextOverflow.ellipsis),
         content: SizedBox(
-          width: 460,
+          width: dialogW,
           child: TextField(
             controller: ctrl,
             autofocus: true,
@@ -183,10 +206,12 @@ class _CoursePageState extends State<CoursePage> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) => SizedBox(
-        height: MediaQuery.sizeOf(ctx).height * 0.85,
+        height: MediaQuery.sizeOf(ctx).height * 0.86,
         child: AgentPanel(
           agent: _agent,
+          isSheet: true,
           onClose: () => Navigator.pop(ctx),
         ),
       ),
@@ -198,9 +223,19 @@ class _CoursePageState extends State<CoursePage> {
     return ListenableBuilder(
       listenable: Listenable.merge([c, s]),
       builder: (context, _) {
+        final width = MediaQuery.sizeOf(context).width;
+        final compact = width < 680;
         final folderSubtitle =
             c.folderPath.isEmpty ? null : c.folderPath.map((f) => f.name).join(' / ');
         final pending = c.untranslatedCount;
+        final failed = c.failedCount;
+        final showActionStrip = s.llmConfigured &&
+            (pending > 0 ||
+                failed > 0 ||
+                c.translating ||
+                c.queuedTranslationCount > 0 ||
+                c.segments.isNotEmpty);
+
         return PopScope(
           canPop: c.isIdle,
           onPopInvokedWithResult: (didPop, _) {
@@ -212,13 +247,24 @@ class _CoursePageState extends State<CoursePage> {
           },
           child: Scaffold(
             appBar: AppBar(
+              titleSpacing: compact ? 4 : null,
               title: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(c.course.name, overflow: TextOverflow.ellipsis),
+                  Text(
+                    c.course.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: compact
+                        ? const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)
+                        : null,
+                  ),
                   if (folderSubtitle != null)
                     Text(
                       folderSubtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: Theme.of(context)
                           .textTheme
                           .labelSmall
@@ -227,44 +273,74 @@ class _CoursePageState extends State<CoursePage> {
                 ],
               ),
               actions: [
-                // 手动提前翻译所有未翻译句子
-                if (pending > 0 && s.llmConfigured)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: OutlinedButton.icon(
-                      onPressed: c.translating ? null : c.translatePendingNow,
-                      icon: c.translating
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.translate, size: 16),
-                      label: Text('立即翻译 ($pending)'),
+                // 桌面端空间充裕，在顶栏显示常用操作；手机端全部收进下方独立操作条，杜绝顶栏重叠！
+                if (!compact && s.llmConfigured) ...[
+                  if (c.translating || c.queuedTranslationCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: OutlinedButton.icon(
+                        onPressed: c.cancelTranslationQueue,
+                        icon: const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        label: Text('翻译中(剩${c.queuedTranslationCount}) · 暂停'),
+                      ),
+                    )
+                  else if (pending > 0)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: OutlinedButton.icon(
+                        onPressed: c.translatePendingNow,
+                        icon: const Icon(Icons.translate, size: 16),
+                        label: Text('立即翻译 ($pending)'),
+                      ),
                     ),
-                  ),
-                // 手动提前总结 & 分小节
-                if (c.segments.isNotEmpty && s.llmConfigured)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: OutlinedButton.icon(
-                      onPressed: c.summarizing ? null : c.summarizeNow,
-                      icon: c.summarizing
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.auto_awesome_outlined, size: 16),
-                      label: const Text('立即总结'),
+                  if (failed > 0 && !c.translating)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Theme.of(context).colorScheme.error,
+                          side: BorderSide(color: Theme.of(context).colorScheme.error),
+                        ),
+                        onPressed: c.retryAllFailed,
+                        icon: const Icon(Icons.refresh, size: 16),
+                        label: Text('重试失败 ($failed)'),
+                      ),
                     ),
-                  ),
+                  if (c.segments.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: OutlinedButton.icon(
+                        onPressed: c.summarizing ? null : c.summarizeNow,
+                        icon: c.summarizing
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.auto_awesome_outlined, size: 16),
+                        label: const Text('立即总结'),
+                      ),
+                    ),
+                ],
                 Padding(
-                  padding: const EdgeInsets.only(right: 4),
+                  padding: const EdgeInsets.only(right: 2),
                   child: FilledButton.tonalIcon(
+                    style: compact
+                        ? FilledButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          )
+                        : null,
                     onPressed: () => _toggleAgent(context),
-                    icon: const Icon(Icons.smart_toy_outlined, size: 18),
-                    label: Text(_showAgent ? '收起助教' : 'AI 助教'),
+                    icon: const Icon(Icons.smart_toy_outlined, size: 17),
+                    label: Text(
+                      compact ? '助教' : (_showAgent ? '收起助教' : 'AI 助教'),
+                      style: compact ? const TextStyle(fontSize: 13) : null,
+                    ),
                   ),
                 ),
                 PopupMenuButton<String>(
@@ -300,7 +376,6 @@ class _CoursePageState extends State<CoursePage> {
                     ),
                   ],
                 ),
-                const SizedBox(width: 4),
               ],
             ),
             body: Row(
@@ -308,67 +383,64 @@ class _CoursePageState extends State<CoursePage> {
                 Expanded(
                   child: Column(
                     children: [
-                      _StatusBar(controller: c, settings: s),
-                      if (c.error != null) _ErrorBanner(message: c.error!, onClose: c.clearError),
+                      _StatusBar(controller: c, settings: s, compact: compact),
+                      if (compact && showActionStrip)
+                        _MobileActionStrip(controller: c),
+                      if (c.error != null)
+                        _ErrorBanner(message: c.error!, onClose: c.clearError),
                       if (c.summaryError != null)
-                        _ErrorBanner(message: '总结失败：${c.summaryError!}', onClose: c.clearSummaryError),
+                        _ErrorBanner(
+                          message: '总结失败：${c.summaryError!}',
+                          onClose: c.clearSummaryError,
+                        ),
                       if (c.summary != null && _mode != ViewMode.outline)
                         _LiveSummaryRibbon(
                           summary: c.summary!,
                           sectionCount: c.sections.length,
-                          summarizing: c.summarizing,
                           onOpenOutline: () => setState(() => _mode = ViewMode.outline),
-                          onSummarizeNow: s.llmConfigured && !c.summarizing ? c.summarizeNow : null,
                         ),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-                        child: SizedBox(
-                          width: double.infinity,
-                          child: SegmentedButton<ViewMode>(
-                            segments: [
-                              const ButtonSegment(
-                                value: ViewMode.both,
-                                label: Text('中日对照'),
-                                icon: Icon(Icons.view_column_outlined, size: 18),
-                              ),
-                              const ButtonSegment(
-                                value: ViewMode.ja,
-                                label: Text('日语原文'),
-                                icon: Icon(Icons.subject, size: 18),
-                              ),
-                              const ButtonSegment(
-                                value: ViewMode.zh,
-                                label: Text('中文翻译'),
-                                icon: Icon(Icons.translate, size: 18),
-                              ),
-                              ButtonSegment(
-                                value: ViewMode.outline,
-                                label: Text(
-                                  c.sections.isEmpty ? '大纲总结' : '大纲 (${c.sections.length})',
-                                ),
-                                icon: const Icon(Icons.toc, size: 18),
-                              ),
-                            ],
-                            selected: {_mode},
-                            onSelectionChanged: (v) => setState(() => _mode = v.first),
-                          ),
-                        ),
+                      _ViewModeBar(
+                        mode: _mode,
+                        sectionCount: c.sections.length,
+                        compact: compact,
+                        onChanged: (m) => setState(() => _mode = m),
                       ),
                       Expanded(
-                        child: _mode == ViewMode.outline
-                            ? _OutlineSummaryView(
-                                controller: c,
-                                settings: s,
-                                onJumpToSegment: _jumpToSegment,
-                              )
-                            : _buildTranscript(context),
+                        child: Stack(
+                          children: [
+                            _mode == ViewMode.outline
+                                ? _OutlineSummaryView(
+                                    controller: c,
+                                    settings: s,
+                                    compact: compact,
+                                    onJumpToSegment: _jumpToSegment,
+                                  )
+                                : _buildTranscript(context, compact: compact),
+                            if (!_follow &&
+                                _mode != ViewMode.outline &&
+                                c.segments.length > 5)
+                              Positioned(
+                                right: 14,
+                                bottom: 14,
+                                child: FilledButton.tonalIcon(
+                                  style: FilledButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    elevation: 2,
+                                  ),
+                                  onPressed: _scrollToLatest,
+                                  icon: const Icon(Icons.arrow_downward_rounded, size: 16),
+                                  label: const Text('最新', style: TextStyle(fontSize: 12)),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
                 ),
-                if (_showAgent && MediaQuery.sizeOf(context).width >= 860)
+                if (_showAgent && width >= 860)
                   SizedBox(
-                    width: MediaQuery.sizeOf(context).width >= 1100 ? 440 : 360,
+                    width: width >= 1100 ? 440 : 360,
                     child: AgentPanel(
                       agent: _agent,
                       onClose: () => setState(() => _showAgent = false),
@@ -376,14 +448,14 @@ class _CoursePageState extends State<CoursePage> {
                   ),
               ],
             ),
-            bottomNavigationBar: _BottomBar(controller: c, settings: s),
+            bottomNavigationBar: _BottomBar(controller: c, settings: s, compact: compact),
           ),
         );
       },
     );
   }
 
-  Widget _buildTranscript(BuildContext context) {
+  Widget _buildTranscript(BuildContext context, {required bool compact}) {
     if (c.loading) return const Center(child: CircularProgressIndicator());
     final live = c.pendingText + c.partial;
     if (c.segments.isEmpty && live.isEmpty) {
@@ -394,7 +466,7 @@ class _CoursePageState extends State<CoursePage> {
     return SelectionArea(
       child: ListView.builder(
         controller: _scroll,
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        padding: EdgeInsets.fromLTRB(compact ? 12 : 16, 6, compact ? 12 : 16, 28),
         itemCount: count,
         itemBuilder: (context, i) {
           if (i == c.segments.length) {
@@ -435,12 +507,283 @@ class _CoursePageState extends State<CoursePage> {
                   mode: _mode,
                   wide: wide,
                   fontScale: s.fontScale,
+                  totalFailedCount: c.failedCount,
                   onRetry: () => c.retry(seg),
+                  onRetryAllFailed: c.retryAllFailed,
                 ),
               ],
             ),
           );
         },
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// 手机端独立 AI 操作条（横向滚动胶囊，绝不重叠）+ 自适应视图切换栏
+// ============================================================================
+
+class _MobileActionStrip extends StatelessWidget {
+  const _MobileActionStrip({required this.controller});
+  final SessionController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = controller;
+    final cs = Theme.of(context).colorScheme;
+    final pending = c.untranslatedCount;
+    final failed = c.failedCount;
+    final queueBusy = c.translating || c.queuedTranslationCount > 0;
+
+    return Container(
+      height: 44,
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: cs.surface,
+        border: Border(bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.6))),
+      ),
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        children: [
+          if (queueBusy) ...[
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.65),
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    c.translationStatusText ?? '翻译中…',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onPrimaryContainer,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            _SmallPillButton(
+              icon: Icons.pause_circle_outline,
+              label: '暂停队列',
+              onPressed: c.cancelTranslationQueue,
+            ),
+          ] else if (pending > 0) ...[
+            _SmallPillButton(
+              icon: Icons.translate,
+              label: '立即翻译 ($pending)',
+              filled: true,
+              onPressed: c.translatePendingNow,
+            ),
+          ],
+          if (failed > 0 && !queueBusy) ...[
+            if (pending > 0) const SizedBox(width: 8),
+            _SmallPillButton(
+              icon: Icons.refresh,
+              label: '重试失败 ($failed)',
+              danger: true,
+              onPressed: c.retryAllFailed,
+            ),
+          ],
+          if (c.segments.isNotEmpty) ...[
+            if (queueBusy || pending > 0 || failed > 0) const SizedBox(width: 8),
+            _SmallPillButton(
+              icon: c.summarizing ? null : Icons.auto_awesome_outlined,
+              loading: c.summarizing,
+              label: c.summarizing ? '总结中…' : '立即总结',
+              onPressed: c.summarizing ? null : c.summarizeNow,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _SmallPillButton extends StatelessWidget {
+  const _SmallPillButton({
+    required this.label,
+    required this.onPressed,
+    this.icon,
+    this.filled = false,
+    this.danger = false,
+    this.loading = false,
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final IconData? icon;
+  final bool filled;
+  final bool danger;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = danger
+        ? cs.errorContainer
+        : filled
+            ? cs.primaryContainer
+            : cs.surfaceContainerHighest.withValues(alpha: 0.7);
+    final fg = danger
+        ? cs.onErrorContainer
+        : filled
+            ? cs.onPrimaryContainer
+            : cs.onSurface;
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(16),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onPressed,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (loading)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else if (icon != null)
+                Icon(icon, size: 14, color: fg),
+              if (loading || icon != null) const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: onPressed == null ? cs.outline : fg,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ViewModeBar extends StatelessWidget {
+  const _ViewModeBar({
+    required this.mode,
+    required this.sectionCount,
+    required this.compact,
+    required this.onChanged,
+  });
+
+  final ViewMode mode;
+  final int sectionCount;
+  final bool compact;
+  final ValueChanged<ViewMode> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    if (!compact) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+        child: SizedBox(
+          width: double.infinity,
+          child: SegmentedButton<ViewMode>(
+            segments: [
+              const ButtonSegment(
+                value: ViewMode.both,
+                label: Text('中日对照'),
+                icon: Icon(Icons.view_column_outlined, size: 18),
+              ),
+              const ButtonSegment(
+                value: ViewMode.ja,
+                label: Text('日语原文'),
+                icon: Icon(Icons.subject, size: 18),
+              ),
+              const ButtonSegment(
+                value: ViewMode.zh,
+                label: Text('中文翻译'),
+                icon: Icon(Icons.translate, size: 18),
+              ),
+              ButtonSegment(
+                value: ViewMode.outline,
+                label: Text(sectionCount == 0 ? '大纲总结' : '大纲 ($sectionCount)'),
+                icon: const Icon(Icons.toc, size: 18),
+              ),
+            ],
+            selected: {mode},
+            onSelectionChanged: (v) => onChanged(v.first),
+          ),
+        ),
+      );
+    }
+
+    // 手机端：等宽胶囊分段控件，单行清晰，绝不折行重叠
+    final items = <(ViewMode, String)>[
+      (ViewMode.both, '对照'),
+      (ViewMode.ja, '日语'),
+      (ViewMode.zh, '中文'),
+      (ViewMode.outline, sectionCount == 0 ? '大纲' : '大纲($sectionCount)'),
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.65),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            for (final (value, label) in items)
+              Expanded(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => onChanged(value),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: mode == value ? cs.surface : Colors.transparent,
+                      borderRadius: BorderRadius.circular(8),
+                      boxShadow: mode == value
+                          ? [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.06),
+                                blurRadius: 3,
+                                offset: const Offset(0, 1),
+                              ),
+                            ]
+                          : null,
+                    ),
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: mode == value ? FontWeight.w600 : FontWeight.w500,
+                        color: mode == value ? cs.primary : cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -454,42 +797,39 @@ class _LiveSummaryRibbon extends StatelessWidget {
   const _LiveSummaryRibbon({
     required this.summary,
     required this.sectionCount,
-    required this.summarizing,
     required this.onOpenOutline,
-    required this.onSummarizeNow,
   });
 
   final CourseSummaryRecord summary;
   final int sectionCount;
-  final bool summarizing;
   final VoidCallback onOpenOutline;
-  final VoidCallback? onSummarizeNow;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final small = Theme.of(context).textTheme.bodySmall;
     final latestLine = [
-      if (summary.latestTopic.isNotEmpty) '最新在讲：${summary.latestTopic}',
-      if (summary.latestActivity.isNotEmpty) '正在做：${summary.latestActivity}',
-    ].join('  ·  ');
+      if (summary.latestTopic.isNotEmpty) '在讲：${summary.latestTopic}',
+      if (summary.latestActivity.isNotEmpty) '在做：${summary.latestActivity}',
+    ].join(' · ');
 
     return InkWell(
       onTap: onOpenOutline,
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+        padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
         decoration: BoxDecoration(
-          color: cs.primaryContainer.withValues(alpha: 0.28),
-          border: Border(bottom: BorderSide(color: cs.outlineVariant)),
+          color: cs.primaryContainer.withValues(alpha: 0.25),
+          border: Border(bottom: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.7))),
         ),
         child: Row(
           children: [
-            Icon(Icons.auto_awesome, size: 16, color: cs.primary),
+            Icon(Icons.auto_awesome, size: 15, color: cs.primary),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
                   if (summary.overallSummary.isNotEmpty)
                     Text(
@@ -508,8 +848,9 @@ class _LiveSummaryRibbon extends StatelessWidget {
                 ],
               ),
             ),
-            Text('共 $sectionCount 节', style: small?.copyWith(color: cs.primary)),
-            const Icon(Icons.chevron_right, size: 18),
+            const SizedBox(width: 6),
+            Text('$sectionCount 节', style: small?.copyWith(color: cs.primary, fontWeight: FontWeight.w600)),
+            Icon(Icons.chevron_right, size: 18, color: cs.primary),
           ],
         ),
       ),
@@ -546,8 +887,9 @@ class _SectionBanner extends StatelessWidget {
                       ),
                 ),
               ),
+              const SizedBox(width: 8),
               Text(
-                '第 ${section.startIndex + 1}~${section.endIndex + 1} 句',
+                '#${section.startIndex + 1}~${section.endIndex + 1}',
                 style: Theme.of(context).textTheme.labelSmall?.copyWith(color: cs.outline),
               ),
             ],
@@ -569,11 +911,13 @@ class _OutlineSummaryView extends StatelessWidget {
   const _OutlineSummaryView({
     required this.controller,
     required this.settings,
+    required this.compact,
     required this.onJumpToSegment,
   });
 
   final SessionController controller;
   final AppSettings settings;
+  final bool compact;
   final ValueChanged<int> onJumpToSegment;
 
   @override
@@ -582,10 +926,29 @@ class _OutlineSummaryView extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final sum = c.summary;
 
+    final summarizeBtn = FilledButton.tonalIcon(
+      style: compact
+          ? FilledButton.styleFrom(visualDensity: VisualDensity.compact)
+          : null,
+      onPressed: c.summarizing || c.segments.isEmpty || !settings.llmConfigured
+          ? null
+          : c.summarizeNow,
+      icon: c.summarizing
+          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+          : const Icon(Icons.refresh, size: 17),
+      label: Text(sum == null ? '立即总结' : '重新总结'),
+    );
+
+    final subtitleText = sum != null
+        ? '更新于 ${SessionController.formatDateTime(sum.updatedAt)} · 覆盖 ${sum.summarizedSegmentCount}/${c.segments.length} 句'
+            '${settings.autoSummaryMinutes > 0 ? ' · 每 ${settings.autoSummaryMinutes} 分钟自动更新' : ''}'
+        : settings.autoSummaryMinutes > 0
+            ? '听课时每 ${settings.autoSummaryMinutes} 分钟自动更新，也可随时手动提前总结'
+            : '点击按钮生成课堂总结与小节大纲';
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+      padding: EdgeInsets.fromLTRB(compact ? 12 : 16, 12, compact ? 12 : 16, 28),
       children: [
-        // 顶部实时总结卡片
         Card(
           elevation: 0,
           color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
@@ -594,42 +957,50 @@ class _OutlineSummaryView extends StatelessWidget {
             side: BorderSide(color: cs.outlineVariant),
           ),
           child: Padding(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
-                  children: [
-                    Icon(Icons.auto_awesome, color: cs.primary, size: 20),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('课堂整体实时总结', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
-                          Text(
-                            sum != null
-                                ? '更新于 ${SessionController.formatDateTime(sum.updatedAt)} · 已覆盖 ${sum.summarizedSegmentCount}/${c.segments.length} 句'
-                                    '${settings.autoSummaryMinutes > 0 ? ' · 听课时每 ${settings.autoSummaryMinutes} 分钟自动更新' : ''}'
-                                : settings.autoSummaryMinutes > 0
-                                    ? '听课时每 ${settings.autoSummaryMinutes} 分钟自动更新，也可随时点右侧按钮提前总结'
-                                    : '点击右侧按钮生成课堂总结与小节大纲',
-                            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.outline),
-                          ),
-                        ],
+                if (compact) ...[
+                  Row(
+                    children: [
+                      Icon(Icons.auto_awesome, color: cs.primary, size: 18),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          '课堂整体实时总结',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                        ),
                       ),
-                    ),
-                    FilledButton.tonalIcon(
-                      onPressed: c.summarizing || c.segments.isEmpty || !settings.llmConfigured
-                          ? null
-                          : c.summarizeNow,
-                      icon: c.summarizing
-                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.refresh, size: 18),
-                      label: Text(sum == null ? '立即总结' : '重新总结'),
-                    ),
-                  ],
-                ),
+                      summarizeBtn,
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitleText,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.outline),
+                  ),
+                ] else
+                  Row(
+                    children: [
+                      Icon(Icons.auto_awesome, color: cs.primary, size: 20),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('课堂整体实时总结', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                            Text(
+                              subtitleText,
+                              style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.outline),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      summarizeBtn,
+                    ],
+                  ),
                 if (sum != null) ...[
                   const SizedBox(height: 12),
                   if (sum.overallSummary.isNotEmpty) ...[
@@ -660,7 +1031,7 @@ class _OutlineSummaryView extends StatelessWidget {
                         ? '开始听课并产生转写句子后，AI 会自动帮你划分小节并生成整体总结。'
                         : !settings.llmConfigured
                             ? '请先在「设置」中配置大模型 API Key（如 DeepSeek），即可使用自动总结与分小节功能。'
-                            : '点击右上角「立即总结」，AI 会立刻把已转写的 ${c.segments.length} 句划分成清晰小节并总结要点。',
+                            : '点击「立即总结」，AI 会立刻把已转写的 ${c.segments.length} 句划分成清晰小节并总结要点。',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: cs.outline),
                   ),
                 ],
@@ -669,7 +1040,7 @@ class _OutlineSummaryView extends StatelessWidget {
           ),
         ),
 
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
         Padding(
           padding: const EdgeInsets.only(left: 4, bottom: 8),
           child: Text(
@@ -725,8 +1096,9 @@ class _OutlineSummaryView extends StatelessWidget {
                               style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 15),
                             ),
                           ),
+                          const SizedBox(width: 6),
                           Text(
-                            '第 ${c.sections[i].startIndex + 1}~${c.sections[i].endIndex + 1} 句',
+                            '#${c.sections[i].startIndex + 1}~${c.sections[i].endIndex + 1}',
                             style: Theme.of(context).textTheme.labelSmall?.copyWith(color: cs.outline),
                           ),
                           const SizedBox(width: 4),
@@ -820,10 +1192,15 @@ class _SessionDivider extends StatelessWidget {
 }
 
 class _StatusBar extends StatelessWidget {
-  const _StatusBar({required this.controller, required this.settings});
+  const _StatusBar({
+    required this.controller,
+    required this.settings,
+    required this.compact,
+  });
 
   final SessionController controller;
   final AppSettings settings;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -832,11 +1209,55 @@ class _StatusBar extends StatelessWidget {
     final (label, color) = switch (c.status) {
       SessionStatus.idle => (c.segments.isEmpty ? '未开始' : '已暂停', cs.outline),
       SessionStatus.connecting => ('连接中…', Colors.orange),
-      SessionStatus.running => ('正在听课', Colors.green),
-      SessionStatus.stopping => ('正在结束…', Colors.orange),
+      SessionStatus.running => (compact ? '听课中' : '正在听课', Colors.green),
+      SessionStatus.stopping => (compact ? '结束中…' : '正在结束…', Colors.orange),
     };
     final small = Theme.of(context).textTheme.bodySmall;
+
+    if (compact) {
+      // 手机端：单行紧凑状态条，绝不占满 3~4 行屏幕高度
+      return Container(
+        width: double.infinity,
+        color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          children: [
+            Icon(Icons.circle, size: 9, color: color),
+            const SizedBox(width: 5),
+            Text(label, style: small?.copyWith(fontWeight: FontWeight.w600)),
+            const SizedBox(width: 10),
+            Text(
+              SessionController.formatTime(c.isRunning ? c.elapsed : c.totalDuration),
+              style: small?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+            ),
+            const SizedBox(width: 10),
+            Text('${c.segments.length} 句', style: small?.copyWith(color: cs.onSurfaceVariant)),
+            const Spacer(),
+            if (c.isRunning && c.usesAudio)
+              SizedBox(
+                width: 48,
+                child: LinearProgressIndicator(
+                  value: c.level,
+                  minHeight: 4,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              )
+            else
+              Flexible(
+                child: Text(
+                  settings.asrProvider.shortLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: small?.copyWith(color: cs.outline),
+                ),
+              ),
+          ],
+        ),
+      );
+    }
+
     return Container(
+      width: double.infinity,
       color: cs.surfaceContainerHighest.withValues(alpha: 0.5),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
       child: Wrap(
@@ -859,7 +1280,7 @@ class _StatusBar extends StatelessWidget {
                 child: LinearProgressIndicator(value: c.level, minHeight: 5, borderRadius: BorderRadius.circular(3)),
               ),
             ]),
-          Text('识别：${settings.asrProvider.label}', style: small),
+          Text('识别：${settings.asrProvider.shortLabel}', style: small),
           if (settings.asrProvider.usesAppAudioCapture)
             Text(
               '音源：${settings.audioSource == AudioSource.systemAudio && SystemAudioCapture.isSupported ? '系统音频' : '麦克风'}',
@@ -890,11 +1311,16 @@ class _ErrorBanner extends StatelessWidget {
     return Container(
       width: double.infinity,
       color: cs.errorContainer,
-      padding: const EdgeInsets.fromLTRB(16, 6, 4, 6),
+      padding: const EdgeInsets.fromLTRB(14, 6, 4, 6),
       child: Row(children: [
         Icon(Icons.error_outline, color: cs.onErrorContainer, size: 18),
         const SizedBox(width: 8),
-        Expanded(child: SelectableText(message, style: TextStyle(color: cs.onErrorContainer))),
+        Expanded(
+          child: SelectableText(
+            message,
+            style: TextStyle(color: cs.onErrorContainer, fontSize: 13),
+          ),
+        ),
         IconButton(onPressed: onClose, icon: const Icon(Icons.close, size: 18)),
       ]),
     );
@@ -913,19 +1339,19 @@ class _EmptyHint extends StatelessWidget {
     final outline = Theme.of(context).colorScheme.outline;
     return Center(
       child: Padding(
-        padding: const EdgeInsets.all(32),
+        padding: const EdgeInsets.all(28),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Icon(running ? Icons.hearing : Icons.school_outlined, size: 56, color: outline),
-          const SizedBox(height: 16),
+          Icon(running ? Icons.hearing : Icons.school_outlined, size: 52, color: outline),
+          const SizedBox(height: 14),
           Text(
-            running ? '正在听…老师开口后文字会出现在这里' : '点击下方「开始听课」，老师说的话会实时转成文字并按批次修复翻译成中文',
+            running ? '正在听…老师开口后文字会出现在这里' : '点击下方「开始听课」，实时转写日语并按批次修复翻译成中文',
             textAlign: TextAlign.center,
             style: t.titleMedium,
           ),
           if (provider == AsrProvider.demo && !running) ...[
             const SizedBox(height: 8),
             Text(
-              '当前是演示模式（模拟一段经济学课）。到右上角「设置」里可切换为 Windows 自带实时字幕、本地离线或云端识别。',
+              '当前是演示模式。在右上角菜单「设置」里可切换为苹果自带识别、Windows 实时字幕、本地离线或云端识别。',
               textAlign: TextAlign.center,
               style: t.bodySmall?.copyWith(color: outline),
             ),
@@ -943,7 +1369,9 @@ class _SegmentTile extends StatelessWidget {
     required this.mode,
     required this.wide,
     required this.fontScale,
+    required this.totalFailedCount,
     required this.onRetry,
+    required this.onRetryAllFailed,
   });
 
   final int index;
@@ -951,7 +1379,9 @@ class _SegmentTile extends StatelessWidget {
   final ViewMode mode;
   final bool wide;
   final double fontScale;
+  final int totalFailedCount;
   final VoidCallback onRetry;
+  final VoidCallback onRetryAllFailed;
 
   @override
   Widget build(BuildContext context) {
@@ -966,7 +1396,7 @@ class _SegmentTile extends StatelessWidget {
     final ja = Text(
       segment.ja,
       locale: const Locale('ja', 'JP'),
-      style: jaTextStyle(base.copyWith(fontSize: 17 * fontScale, height: 1.5)),
+      style: jaTextStyle(base.copyWith(fontSize: 16.5 * fontScale, height: 1.5)),
     );
     final zh = _zh(context, base, big: mode == ViewMode.zh);
 
@@ -978,11 +1408,11 @@ class _SegmentTile extends StatelessWidget {
           const SizedBox(width: 24),
           Expanded(child: zh),
         ]),
-      _ => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ja, const SizedBox(height: 2), zh]),
+      _ => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ja, const SizedBox(height: 3), zh]),
     };
 
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.symmetric(vertical: 7),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [time, const SizedBox(height: 2), body]),
     );
   }
@@ -990,22 +1420,35 @@ class _SegmentTile extends StatelessWidget {
   Widget _zh(BuildContext context, TextStyle base, {required bool big}) {
     final cs = Theme.of(context).colorScheme;
     final style = zhTextStyle(base.copyWith(
-      fontSize: (big ? 22 : 17) * fontScale,
+      fontSize: (big ? 21 : 16.5) * fontScale,
       height: 1.5,
       color: big ? null : cs.primary,
     ));
-    final hint = style.copyWith(color: cs.outline, fontStyle: FontStyle.italic, fontSize: 14 * fontScale);
+    final hint = style.copyWith(color: cs.outline, fontStyle: FontStyle.italic, fontSize: 13.5 * fontScale);
     switch (segment.state) {
       case TranslationState.skipped:
         return Text('（未配置翻译模型）', style: hint);
       case TranslationState.waiting:
-        return Text('待凑批翻译（可点右上角「立即翻译」）', style: hint);
+        return Text(
+          segment.error != null && segment.error!.isNotEmpty
+              ? segment.error!
+              : '待翻译（凑批中，可点「立即翻译」）',
+          style: hint,
+        );
       case TranslationState.translating when segment.zh.isEmpty:
-        return Text('修复并翻译中…', style: hint);
+        return Text(
+          segment.error != null && segment.error!.isNotEmpty
+              ? segment.error!
+              : '修复并翻译中…',
+          style: hint,
+        );
       case TranslationState.failed:
-        return Row(children: [
-          Flexible(
-            child: Tooltip(
+        return Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Tooltip(
               message: segment.error ?? '',
               child: Text(
                 '翻译失败：${segment.error ?? ''}',
@@ -1014,9 +1457,29 @@ class _SegmentTile extends StatelessWidget {
                 style: hint.copyWith(color: cs.error),
               ),
             ),
-          ),
-          TextButton(onPressed: onRetry, child: const Text('重试')),
-        ]);
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              onPressed: onRetry,
+              child: const Text('重试本句', style: TextStyle(fontSize: 12)),
+            ),
+            if (totalFailedCount > 1)
+              FilledButton.tonal(
+                style: FilledButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: onRetryAllFailed,
+                child: Text('重试全部失败 ($totalFailedCount)', style: const TextStyle(fontSize: 12)),
+              ),
+          ],
+        );
       case TranslationState.translating:
       case TranslationState.done:
         return Text(segment.zh, locale: const Locale('zh', 'CN'), style: style);
@@ -1043,13 +1506,13 @@ class _LiveTile extends StatelessWidget {
     final outline = theme.colorScheme.outline;
     final small = mode == ViewMode.zh;
     final base = jaTextStyle(
-      theme.textTheme.bodyLarge!.copyWith(fontSize: (small ? 14 : 17) * fontScale, height: 1.5),
+      theme.textTheme.bodyLarge!.copyWith(fontSize: (small ? 14 : 16.5) * fontScale, height: 1.5),
     );
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Padding(
-          padding: const EdgeInsets.only(top: 6, right: 8),
+          padding: const EdgeInsets.only(top: 5, right: 8),
           child: Icon(Icons.graphic_eq, size: 16, color: theme.colorScheme.primary),
         ),
         Expanded(
@@ -1067,10 +1530,15 @@ class _LiveTile extends StatelessWidget {
 }
 
 class _BottomBar extends StatelessWidget {
-  const _BottomBar({required this.controller, required this.settings});
+  const _BottomBar({
+    required this.controller,
+    required this.settings,
+    required this.compact,
+  });
 
   final SessionController controller;
   final AppSettings settings;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1080,16 +1548,24 @@ class _BottomBar extends StatelessWidget {
     final showSourceToggle =
         SystemAudioCapture.isSupported && s.asrProvider.usesAppAudioCapture;
     final cs = Theme.of(context).colorScheme;
+
+    final leftHint = compact
+        ? (s.llmConfigured
+            ? '每 ${s.translateBatchSize} 句自动译 · 优先最新'
+            : '已自动保存笔记（未配置翻译）')
+        : (c.notesDir != null ? '笔记位置：${c.notesDir}' : '自动保存到本地数据库与课程笔记');
+
     return SafeArea(
       child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+        padding: EdgeInsets.fromLTRB(compact ? 14 : 16, 8, compact ? 14 : 16, 10),
         decoration: BoxDecoration(
+          color: cs.surface,
           border: Border(top: BorderSide(color: Theme.of(context).dividerColor)),
         ),
         child: Row(children: [
           Expanded(
             child: Text(
-              c.notesDir != null ? '笔记位置：${c.notesDir}' : '自动保存到本地数据库与课程笔记',
+              leftHint,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(color: cs.outline),
@@ -1115,9 +1591,9 @@ class _BottomBar extends StatelessWidget {
               ),
             ),
           ],
-          const SizedBox(width: 12),
+          const SizedBox(width: 10),
           SizedBox(
-            height: 48,
+            height: 44,
             child: c.isRunning
                 ? FilledButton.icon(
                     style: FilledButton.styleFrom(backgroundColor: cs.error),

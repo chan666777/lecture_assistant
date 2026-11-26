@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
@@ -110,6 +112,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _showLogs() async {
+    final size = MediaQuery.sizeOf(context);
     await showDialog<void>(
       context: context,
       builder: (ctx) {
@@ -117,8 +120,8 @@ class _SettingsPageState extends State<SettingsPage> {
         return AlertDialog(
           title: const Text('运行日志'),
           content: SizedBox(
-            width: 640,
-            height: 420,
+            width: math.min(640, size.width * 0.88),
+            height: math.min(420, size.height * 0.58),
             child: SingleChildScrollView(
               reverse: true,
               child: SelectableText(
@@ -195,12 +198,16 @@ class _SettingsPageState extends State<SettingsPage> {
                   DropdownButtonFormField<AsrProvider>(
                     key: ValueKey('provider-${p.name}'),
                     initialValue: p,
+                    isExpanded: true,
                     decoration: const InputDecoration(labelText: '识别服务', border: OutlineInputBorder()),
                     items: [
                       for (final e in AsrProvider.values)
                         if ((e != AsrProvider.windowsLiveCaptions || WindowsLiveCaptionsAsrEngine.isSupported) &&
                             (e != AsrProvider.appleSpeech || AppleSpeechAsrEngine.isSupported))
-                          DropdownMenuItem(value: e, child: Text(e.label)),
+                          DropdownMenuItem(
+                            value: e,
+                            child: Text(e.label, overflow: TextOverflow.ellipsis),
+                          ),
                     ],
                     onChanged: (v) {
                       if (v != null) s.asrProvider = v;
@@ -239,10 +246,14 @@ class _SettingsPageState extends State<SettingsPage> {
                       DropdownButtonFormField<AudioSource>(
                         key: ValueKey('source-${s.audioSource.name}'),
                         initialValue: s.audioSource,
+                        isExpanded: true,
                         decoration: const InputDecoration(labelText: '音频来源', border: OutlineInputBorder()),
                         items: [
                           for (final src in AudioSource.values)
-                            DropdownMenuItem(value: src, child: Text(src.label)),
+                            DropdownMenuItem(
+                              value: src,
+                              child: Text(src.label, overflow: TextOverflow.ellipsis),
+                            ),
                         ],
                         onChanged: (v) {
                           if (v != null) s.audioSource = v;
@@ -331,18 +342,19 @@ class _SettingsPageState extends State<SettingsPage> {
                     initialValue: const [1, 3, 5, 8, 10, 15, 20].contains(s.translateBatchSize)
                         ? s.translateBatchSize
                         : 10,
+                    isExpanded: true,
                     decoration: const InputDecoration(
-                      labelText: '每几句自动翻译一次（默认每 10 句，也可随时手动点「立即翻译」）',
+                      labelText: '每几句自动翻译一次',
                       border: OutlineInputBorder(),
                     ),
                     items: const [
-                      DropdownMenuItem(value: 1, child: Text('每 1 句（逐句即时翻译）')),
-                      DropdownMenuItem(value: 3, child: Text('每 3 句')),
-                      DropdownMenuItem(value: 5, child: Text('每 5 句')),
-                      DropdownMenuItem(value: 8, child: Text('每 8 句')),
-                      DropdownMenuItem(value: 10, child: Text('每 10 句（推荐・省费且更易修复 ASR 错字）')),
-                      DropdownMenuItem(value: 15, child: Text('每 15 句')),
-                      DropdownMenuItem(value: 20, child: Text('每 20 句')),
+                      DropdownMenuItem(value: 1, child: Text('每 1 句（逐句即时翻译）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 3, child: Text('每 3 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 5, child: Text('每 5 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 8, child: Text('每 8 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 10, child: Text('每 10 句（推荐・省费且更易修复错字）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 15, child: Text('每 15 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 20, child: Text('每 20 句', overflow: TextOverflow.ellipsis)),
                     ],
                     onChanged: (v) {
                       if (v != null) s.translateBatchSize = v;
@@ -354,17 +366,18 @@ class _SettingsPageState extends State<SettingsPage> {
                     initialValue: const [0, 2, 4, 6, 8, 10].contains(s.translateContextCount)
                         ? s.translateContextCount
                         : 4,
+                    isExpanded: true,
                     decoration: const InputDecoration(
-                      labelText: '翻译时额外携带的前文句数（默认前 4 句）',
+                      labelText: '翻译额外携带的前文句数',
                       border: OutlineInputBorder(),
                     ),
                     items: const [
-                      DropdownMenuItem(value: 0, child: Text('0 句（不带前文）')),
-                      DropdownMenuItem(value: 2, child: Text('前 2 句')),
-                      DropdownMenuItem(value: 4, child: Text('前 4 句（推荐）')),
-                      DropdownMenuItem(value: 6, child: Text('前 6 句')),
-                      DropdownMenuItem(value: 8, child: Text('前 8 句')),
-                      DropdownMenuItem(value: 10, child: Text('前 10 句')),
+                      DropdownMenuItem(value: 0, child: Text('0 句（不带前文）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 2, child: Text('前 2 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 4, child: Text('前 4 句（推荐）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 6, child: Text('前 6 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 8, child: Text('前 8 句', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 10, child: Text('前 10 句', overflow: TextOverflow.ellipsis)),
                     ],
                     onChanged: (v) {
                       if (v != null) s.translateContextCount = v;
@@ -376,23 +389,24 @@ class _SettingsPageState extends State<SettingsPage> {
                     initialValue: const [0, 3, 5, 10, 15].contains(s.autoSummaryMinutes)
                         ? s.autoSummaryMinutes
                         : 5,
+                    isExpanded: true,
                     decoration: const InputDecoration(
-                      labelText: '听课期间自动总结与分小节间隔（默认每 5 分钟）',
+                      labelText: '听课期间自动总结与分小节间隔',
                       border: OutlineInputBorder(),
                     ),
                     items: const [
-                      DropdownMenuItem(value: 0, child: Text('关闭自动总结（仅手动点击）')),
-                      DropdownMenuItem(value: 3, child: Text('每 3 分钟')),
-                      DropdownMenuItem(value: 5, child: Text('每 5 分钟（推荐）')),
-                      DropdownMenuItem(value: 10, child: Text('每 10 分钟')),
-                      DropdownMenuItem(value: 15, child: Text('每 15 分钟')),
+                      DropdownMenuItem(value: 0, child: Text('关闭自动总结（仅手动点击）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 3, child: Text('每 3 分钟', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 5, child: Text('每 5 分钟（推荐）', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 10, child: Text('每 10 分钟', overflow: TextOverflow.ellipsis)),
+                      DropdownMenuItem(value: 15, child: Text('每 15 分钟', overflow: TextOverflow.ellipsis)),
                     ],
                     onChanged: (v) {
                       if (v != null) s.autoSummaryMinutes = v;
                     },
                   ),
                   const SizedBox(height: 4),
-                  Text('翻译提示词会自动带上「课堂 100 字总结 + 当前小节总结 + 术语表 + 前文句数」，让模型先修复 ASR 错字再翻译。', style: hintStyle),
+                  Text('翻译队列采用「最新优先」策略，遇错自动重试最多 3 次并可一键重试全部失败句。', style: hintStyle),
 
                   const _Section('笔记保存位置'),
                   _Field(
@@ -412,11 +426,15 @@ class _SettingsPageState extends State<SettingsPage> {
                             !CodexAgentController.isCodexSupported
                         ? AgentBackend.llmApi
                         : s.agentBackend,
+                    isExpanded: true,
                     decoration: const InputDecoration(labelText: '助教后端', border: OutlineInputBorder()),
                     items: [
                       for (final b in AgentBackend.values)
                         if (b != AgentBackend.localCodex || CodexAgentController.isCodexSupported)
-                          DropdownMenuItem(value: b, child: Text(b.label)),
+                          DropdownMenuItem(
+                            value: b,
+                            child: Text(b.label, overflow: TextOverflow.ellipsis),
+                          ),
                     ],
                     onChanged: (v) {
                       if (v != null) s.agentBackend = v;
@@ -426,9 +444,40 @@ class _SettingsPageState extends State<SettingsPage> {
                   Text(
                     s.agentBackend == AgentBackend.localCodex
                         ? '使用本机 Codex CLI 回答，不消耗额外 API Key 费用（仅电脑端可用）。'
-                        : '直接复用上方配置的 DeepSeek / OpenAI / Gemini 等大模型 API，秒级流式输出，电脑和手机三端通用。',
+                        : '默认开启「高思考」深度推理，翻译继续用高速模型，互不拖慢。',
                     style: hintStyle,
                   ),
+                  if (s.agentBackend == AgentBackend.llmApi || !CodexAgentController.isCodexSupported) ...[
+                    const SizedBox(height: 12),
+                    Text('Agent 思考强度（默认高思考）', style: Theme.of(context).textTheme.bodyMedium),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final lv in AgentThinkingLevel.values)
+                          ChoiceChip(
+                            label: Text(lv.label),
+                            selected: s.agentThinkingLevel == lv,
+                            onSelected: (_) => s.agentThinkingLevel = lv,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _Field(
+                      key: ValueKey('agent-model-$_llmFormVersion'),
+                      label: 'Agent 专用模型（留空则自动选用思考高模型）',
+                      initial: s.agentModel,
+                      hint: '当前自动生效：${s.effectiveAgentModel}',
+                      onChanged: (v) => s.agentModel = v,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '当前助教实际模型：${s.effectiveAgentModel}（${s.agentThinkingLevel.description}）。'
+                      '也可在助教聊天窗口右上角随时切换思考强度。',
+                      style: hintStyle,
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Wrap(
                     spacing: 8,

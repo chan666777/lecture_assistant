@@ -5,16 +5,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// 语音识别服务商。
 enum AsrProvider {
-  demo('演示模式（无需 Key）', ''),
-  windowsLiveCaptions('Windows 自带实时字幕（推荐・免模型）', ''),
-  appleSpeech('苹果自带语音识别（推荐・离线免费）', ''),
-  localSherpa('本地离线（SenseVoice）', 'sense-voice-int8'),
-  soniox('Soniox', 'stt-rt-v6'),
-  deepgram('Deepgram', 'nova-3'),
-  openai('OpenAI 实时转写', 'gpt-4o-transcribe');
+  demo('演示模式（无需 Key）', '演示模式', ''),
+  windowsLiveCaptions('Windows 自带实时字幕（推荐・免模型）', '系统字幕', ''),
+  appleSpeech('苹果自带语音识别（推荐・离线免费）', '苹果识别', ''),
+  localSherpa('本地离线（SenseVoice）', '本地离线', 'sense-voice-int8'),
+  soniox('Soniox', 'Soniox', 'stt-rt-v6'),
+  deepgram('Deepgram', 'Deepgram', 'nova-3'),
+  openai('OpenAI 实时转写', 'OpenAI', 'gpt-4o-transcribe');
 
-  const AsrProvider(this.label, this.defaultModel);
+  const AsrProvider(this.label, this.shortLabel, this.defaultModel);
   final String label;
+  final String shortLabel;
   final String defaultModel;
 
   bool get needsKey =>
@@ -47,21 +48,36 @@ enum AgentBackend {
   final String label;
 }
 
+/// AI 课堂助教思考强度（默认高思考，用户可随时调节）。
+enum AgentThinkingLevel {
+  high('高思考', '深度推理（默认推荐）'),
+  medium('中思考', '推理与速度均衡'),
+  low('低思考', '轻度思考，响应较快'),
+  off('关闭思考', '普通模式，速度最快');
+
+  const AgentThinkingLevel(this.label, this.description);
+  final String label;
+  final String description;
+
+  bool get enabled => this != AgentThinkingLevel.off;
+}
+
 /// OpenAI 兼容接口的预设（翻译 / Agent 共用）。
 class LlmPreset {
-  const LlmPreset(this.name, this.baseUrl, this.model);
+  const LlmPreset(this.name, this.baseUrl, this.model, this.thinkingModel);
   final String name;
   final String baseUrl;
   final String model;
+  final String thinkingModel;
 }
 
 const llmPresets = <LlmPreset>[
-  LlmPreset('OpenAI', 'https://api.openai.com/v1', 'gpt-4o-mini'),
+  LlmPreset('OpenAI', 'https://api.openai.com/v1', 'gpt-4o-mini', 'o4-mini'),
   LlmPreset('Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai',
-      'gemini-2.5-flash-lite'),
-  LlmPreset('DeepSeek', 'https://api.deepseek.com/v1', 'deepseek-chat'),
+      'gemini-2.5-flash-lite', 'gemini-2.5-pro'),
+  LlmPreset('DeepSeek', 'https://api.deepseek.com/v1', 'deepseek-chat', 'deepseek-reasoner'),
   LlmPreset('通义千问', 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      'qwen-plus'),
+      'qwen-plus', 'qwen-plus'),
 ];
 
 /// 所有用户设置，持久化在本地 SharedPreferences。
@@ -186,6 +202,43 @@ class AppSettings extends ChangeNotifier {
   set agentCompactThresholdK(int v) {
     _prefs.setInt('agent.compactThresholdK', v.clamp(8, 2000));
     notifyListeners();
+  }
+
+  /// Agent 思考强度（默认高思考，用户可随时调节为高/中/低/关闭）。
+  AgentThinkingLevel get agentThinkingLevel {
+    final name = _s('agent.thinkingLevel', AgentThinkingLevel.high.name);
+    return AgentThinkingLevel.values.firstWhere(
+      (e) => e.name == name,
+      orElse: () => AgentThinkingLevel.high,
+    );
+  }
+
+  set agentThinkingLevel(AgentThinkingLevel v) => _set('agent.thinkingLevel', v.name);
+
+  /// Agent 专用模型名（留空则根据思考开关与服务商自动选用高思考模型，例如 DeepSeek 自动用 deepseek-reasoner）。
+  String get agentModel => _s('agent.model', '').trim();
+  set agentModel(String v) => _set('agent.model', v);
+
+  /// Agent 实际生效的模型名称：
+  /// - 用户手动填了 agentModel 时优先使用用户指定；
+  /// - 否则在开启思考模式时，自动匹配对应服务商的思考高模型；
+  /// - 关闭思考时，直接复用翻译模型。
+  String get effectiveAgentModel {
+    if (agentModel.isNotEmpty) return agentModel;
+    final base = llmBaseUrl.toLowerCase();
+    final m = llmModel;
+    if (!agentThinkingLevel.enabled) return m;
+    if (base.contains('deepseek') && (m.isEmpty || m == 'deepseek-chat')) {
+      return 'deepseek-reasoner';
+    }
+    if (base.contains('generativelanguage.googleapis.com') &&
+        (m.isEmpty || m == 'gemini-2.5-flash-lite' || m == 'gemini-2.0-flash')) {
+      return 'gemini-2.5-pro';
+    }
+    if (base.contains('api.openai.com') && (m.isEmpty || m == 'gpt-4o-mini' || m == 'gpt-4o')) {
+      return 'o4-mini';
+    }
+    return m;
   }
 
   // ---------- 术语 ----------

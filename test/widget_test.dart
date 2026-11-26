@@ -49,4 +49,63 @@ void main() {
 
     controller.dispose();
   });
+
+  testWidgets('mobile 390x844 course page renders cleanly without overflow and shows batch retry', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    SharedPreferences.setMockInitialValues({
+      'llm.baseUrl': 'https://api.deepseek.com/v1',
+      'llm.key': 'sk-test-key',
+      'llm.model': 'deepseek-chat',
+    });
+    final settings = await AppSettings.load();
+    final now = DateTime(2026, 11, 26, 9, 0);
+    final course = CourseRecord(
+      id: 2,
+      folderId: null,
+      name: '非常に長い講義タイトル：現代日本経済学特論 第十二回',
+      glossary: '',
+      createdAt: now,
+      updatedAt: now,
+    );
+
+    final controller = SessionController(settings, course: course);
+    // 模拟 3 句未翻译 + 2 句翻译失败，验证手机端操作条与分段控件零溢出
+    for (var i = 0; i < 5; i++) {
+      final seg = Segment(i, 'テスト文第${i + 1}句です。', Duration(seconds: i * 10), sessionKey: -1);
+      if (i < 2) {
+        seg.state = TranslationState.failed;
+        seg.error = '超时错误';
+      } else {
+        seg.state = TranslationState.waiting;
+      }
+      controller.segments.add(seg);
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CoursePage(settings: settings, course: course, controller: controller),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('立即翻译 (5)'), findsOneWidget);
+    expect(find.text('重试失败 (2)'), findsOneWidget);
+    expect(find.text('立即总结'), findsOneWidget);
+    expect(find.text('对照'), findsOneWidget);
+    expect(find.text('日语'), findsOneWidget);
+    expect(find.text('中文'), findsOneWidget);
+    expect(find.text('大纲'), findsOneWidget);
+
+    await tester.tap(find.text('大纲'));
+    await tester.pumpAndSettle();
+    expect(find.text('课堂整体实时总结'), findsOneWidget);
+
+    controller.dispose();
+  });
 }

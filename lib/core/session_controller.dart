@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -46,6 +45,48 @@ class SessionInfo {
   SessionInfo(this.startedAt, this.duration);
   final DateTime startedAt;
   Duration duration;
+}
+
+/// 将待翻译句子按「**最新优先、由后往前**」切成安全批次：
+/// - 批次本身按从新到旧排列（例如 800 句先翻第 791~800 句，再翻 781~790 … 最后 1~10）；
+/// - 同一批次内保持自然先后顺序（791→800），确保上下文连贯修复 ASR 错字；
+/// - 同时限制每批最多 [maxBatchSize] 句且总字数不超过 [maxBatchChars]，避免单批过大超时或截断。
+List<List<T>> splitLatestFirstBatches<T>(
+  List<T> items, {
+  required int maxBatchSize,
+  required int Function(T item) charLength,
+  int maxBatchChars = 2200,
+}) {
+  if (items.isEmpty) return const [];
+  final sizeCap = math.max(1, maxBatchSize);
+  final charCap = math.max(200, maxBatchChars);
+  final batches = <List<T>>[];
+
+  var end = items.length;
+  while (end > 0) {
+    final chunk = <T>[];
+    var chars = 0;
+    while (end > 0 && chunk.length < sizeCap) {
+      final item = items[end - 1];
+      final len = charLength(item);
+      if (chunk.isNotEmpty && chars + len > charCap) break;
+      chunk.add(item);
+      chars += len;
+      end--;
+    }
+    batches.add(chunk.reversed.toList());
+  }
+  return batches;
+}
+
+class _TranslationJob {
+  _TranslationJob(this.segments, {this.attempt = 0});
+
+  final List<Segment> segments;
+  final int attempt;
+
+  /// 优先级 = 批次内最新句子的 id（越大越新，始终优先翻译最新批次）。
+  int get priority => segments.isEmpty ? -1 : segments.map((s) => s.id).reduce(math.max);
 }
 
 /// 一门课程的听课流程：
@@ -102,11 +143,16 @@ class SessionController extends ChangeNotifier {
   Timer? _summaryTimer;
   Timer? _saveTimer;
 
-  /// 排队等待批量翻译的批次队列
-  final _batchQueue = Queue<List<Segment>>();
+  /// 优先翻译队列（每次始终挑 priority 最高即最新的批次先翻译）
+  final List<_TranslationJob> _batchQueue = [];
+  List<Segment> _activeBatch = const [];
+  int _queueEpoch = 0;
+  String? _retryBanner;
 
   /// 尚未凑满一批（translateBatchSize）的待翻译句子
   final List<Segment> _pendingBatch = [];
+
+  static const int maxTranslateRetries = 3;
 
   int _nextId = 0;
   bool _disposed = false;
@@ -141,6 +187,21 @@ class SessionController extends ChangeNotifier {
           s.state == TranslationState.skipped ||
           s.state == TranslationState.failed)
       .length;
+
+  /// 当前翻译失败的句子数（支持一键批量重试）。
+  int get failedCount => segments.where((s) => s.state == TranslationState.failed).length;
+
+  /// 当前正在队列中等待或正在翻译的句子总数。
+  int get queuedTranslationCount =>
+      _activeBatch.length + _batchQueue.fold<int>(0, (sum, j) => sum + j.segments.length);
+
+  /// 翻译队列实时状态提示（例如「翻译中（最新优先）· 剩 120 句」）。
+  String? get translationStatusText {
+    if (_retryBanner != null) return _retryBanner;
+    final rem = queuedTranslationCount;
+    if (!translating && rem == 0) return null;
+    return rem > 0 ? '翻译中（最新优先）· 剩 $rem 句' : '翻译中…';
+  }
 
   /// 当前最新小节（供翻译提示词使用）。
   String get latestSectionBrief {
@@ -451,11 +512,39 @@ class SessionController extends ChangeNotifier {
     if (_pendingBatch.isEmpty) return;
     final batch = List<Segment>.from(_pendingBatch);
     _pendingBatch.clear();
-    _batchQueue.add(batch);
-    _pumpBatches();
+    _enqueueBatchesLatestFirst(batch);
   }
 
-  /// 手动立即翻译所有尚未翻译 / 攒批中 / 失败的句子。
+  /// 将一批待翻译句子按「最新优先 + 单批字数安全上限」加入优先队列。
+  void _enqueueBatchesLatestFirst(List<Segment> todo, {int attempt = 0}) {
+    if (todo.isEmpty) return;
+    final inFlight = <Segment>{
+      ..._activeBatch,
+      for (final j in _batchQueue) ...j.segments,
+    };
+    final fresh = todo.where((s) => !inFlight.contains(s)).toList()
+      ..sort((a, b) => a.id.compareTo(b.id));
+    if (fresh.isEmpty) return;
+
+    final chunks = splitLatestFirstBatches<Segment>(
+      fresh,
+      maxBatchSize: settings.translateBatchSize,
+      charLength: (s) => s.ja.length,
+    );
+    for (final chunk in chunks) {
+      for (final s in chunk) {
+        s
+          ..zh = ''
+          ..error = null
+          ..state = TranslationState.waiting;
+      }
+      _batchQueue.add(_TranslationJob(chunk, attempt: attempt));
+    }
+    _pumpBatches();
+    _notify();
+  }
+
+  /// 手动立即翻译所有尚未翻译 / 攒批中 / 失败的句子（最新优先，再逐批回补旧句）。
   void translatePendingNow() {
     if (!settings.llmConfigured) {
       error = '请先在「设置」里填写翻译大模型 API Key';
@@ -463,56 +552,98 @@ class SessionController extends ChangeNotifier {
       return;
     }
     _pendingBatch.clear();
-    final queued = _batchQueue.expand((b) => b).toSet();
     final todo = segments
         .where((s) =>
-            !queued.contains(s) &&
-            (s.state == TranslationState.waiting ||
-                s.state == TranslationState.skipped ||
-                s.state == TranslationState.failed))
+            s.state == TranslationState.waiting ||
+            s.state == TranslationState.skipped ||
+            s.state == TranslationState.failed)
         .toList();
     if (todo.isEmpty) return;
+    AppLogger.log('TRANSLATE', '手动触发批量翻译：共 ${todo.length} 句（最新优先队列）');
+    _enqueueBatchesLatestFirst(todo);
+  }
 
-    final batchSize = settings.translateBatchSize;
-    for (var i = 0; i < todo.length; i += batchSize) {
-      final chunk = todo.sublist(i, math.min(i + batchSize, todo.length));
-      for (final s in chunk) {
-        s
-          ..zh = ''
-          ..error = null
-          ..state = TranslationState.waiting;
-      }
-      _batchQueue.add(chunk);
+  /// 一键重试所有翻译失败的句子（按最新优先分批重试，无需逐条点击）。
+  void retryAllFailed() {
+    if (!settings.llmConfigured) {
+      error = '请先在「设置」里填写翻译大模型 API Key';
+      _notify();
+      return;
     }
-    _pumpBatches();
+    final failed = segments.where((s) => s.state == TranslationState.failed).toList();
+    if (failed.isEmpty) return;
+    AppLogger.log('TRANSLATE', '一键重试全部失败句：共 ${failed.length} 句（最新优先队列）');
+    _enqueueBatchesLatestFirst(failed);
+  }
+
+  /// 暂停/清空当前排队中的翻译队列（已翻译完成的句子会保留）。
+  void cancelTranslationQueue() {
+    _queueEpoch++;
+    for (final j in _batchQueue) {
+      for (final s in j.segments) {
+        if (s.state == TranslationState.waiting || s.state == TranslationState.translating) {
+          s.state = TranslationState.waiting;
+          s.error = null;
+        }
+      }
+    }
+    _batchQueue.clear();
+    _retryBanner = null;
+    AppLogger.log('TRANSLATE', '用户暂停了待翻译队列');
     _notify();
   }
 
   void retry(Segment seg) {
-    if (!settings.llmConfigured) return;
+    if (!settings.llmConfigured) {
+      error = '请先在「设置」里填写翻译大模型 API Key';
+      _notify();
+      return;
+    }
     _pendingBatch.remove(seg);
-    seg
-      ..zh = ''
-      ..error = null
-      ..state = TranslationState.waiting;
-    _batchQueue.add([seg]);
-    _pumpBatches();
-    _notify();
+    _enqueueBatchesLatestFirst([seg]);
   }
 
   void _pumpBatches() {
-    if (translating || _batchQueue.isEmpty) return;
-    final batch = _batchQueue.removeFirst();
+    if (translating || _batchQueue.isEmpty || _disposed) return;
+    // 始终挑选最新（priority 最大）的批次优先翻译！
+    var bestIdx = 0;
+    var bestPriority = _batchQueue[0].priority;
+    for (var i = 1; i < _batchQueue.length; i++) {
+      final p = _batchQueue[i].priority;
+      if (p > bestPriority) {
+        bestPriority = p;
+        bestIdx = i;
+      }
+    }
+    final job = _batchQueue.removeAt(bestIdx);
     translating = true;
-    _translateBatch(batch).whenComplete(() {
+    _activeBatch = job.segments;
+    final epoch = _queueEpoch;
+    _translateJob(job, epoch).whenComplete(() {
       translating = false;
+      _activeBatch = const [];
+      _retryBanner = null;
       _notify();
       _pumpBatches();
     });
   }
 
-  Future<void> _translateBatch(List<Segment> batch) async {
-    if (batch.isEmpty) return;
+  static bool _isNonRetryableError(String msg) {
+    final lower = msg.toLowerCase();
+    return lower.contains(' 401') ||
+        lower.contains(' 403') ||
+        lower.contains('invalid_api_key') ||
+        lower.contains('incorrect api key') ||
+        lower.contains('authentication') ||
+        lower.contains('insufficient_quota') ||
+        lower.contains('insufficient balance') ||
+        lower.contains('余额不足');
+  }
+
+  Future<void> _translateJob(_TranslationJob job, int epoch) async {
+    final batch = job.segments;
+    if (batch.isEmpty || _disposed) return;
+
     final firstIdx = segments.indexOf(batch.first);
     final ctxCount = settings.translateContextCount;
     final context = (firstIdx > 0 && ctxCount > 0)
@@ -524,13 +655,16 @@ class SessionController extends ChangeNotifier {
 
     for (final s in batch) {
       s.state = TranslationState.translating;
-      s.error = null;
+      s.error = job.attempt > 0 ? '自动重试中 (${job.attempt}/$maxTranslateRetries)…' : null;
     }
+    _retryBanner = job.attempt > 0
+        ? '翻译重试中 (${job.attempt}/$maxTranslateRetries) · 剩 $queuedTranslationCount 句'
+        : null;
     _notify();
 
     AppLogger.log(
       'TRANSLATE',
-      '开始批量翻译 ${batch.length} 句（前文 ${context.length} 句，有总结=${summary != null}）',
+      '开始批量翻译 ${batch.length} 句（#${firstIdx + 1}~#${firstIdx + batch.length}，第 ${job.attempt + 1} 次尝试，队列剩 ${_batchQueue.length} 批）',
     );
 
     try {
@@ -552,25 +686,83 @@ class SessionController extends ChangeNotifier {
         _notify();
       }
 
+      final missed = <Segment>[];
       for (var i = 0; i < batch.length; i++) {
         final s = batch[i];
         final zh = (lastMap[i] ?? s.zh).trim();
         if (zh.isNotEmpty) {
           s.zh = zh;
+          s.error = null;
           s.state = TranslationState.done;
+          unawaited(_persistSegmentUpdate(s));
         } else {
-          s.state = TranslationState.failed;
-          s.error = '模型未返回该句译文';
+          missed.add(s);
         }
-        unawaited(_persistSegmentUpdate(s));
+      }
+
+      if (missed.isNotEmpty) {
+        if (job.attempt < maxTranslateRetries && epoch == _queueEpoch && !_disposed) {
+          AppLogger.log('TRANSLATE', '本批漏翻 ${missed.length} 句，自动加入重试 (${job.attempt + 1}/$maxTranslateRetries)');
+          for (final s in missed) {
+            s.state = TranslationState.waiting;
+            s.error = '自动重试中 (${job.attempt + 1}/$maxTranslateRetries)…';
+          }
+          await Future<void>.delayed(Duration(milliseconds: 1200 * (job.attempt + 1)));
+          if (!_disposed && epoch == _queueEpoch) {
+            _batchQueue.add(_TranslationJob(missed, attempt: job.attempt + 1));
+          }
+        } else {
+          for (final s in missed) {
+            s.state = TranslationState.failed;
+            s.error = '模型未返回该句译文';
+            unawaited(_persistSegmentUpdate(s));
+          }
+        }
       }
     } catch (e) {
       final msg = e.toString().replaceFirst('Exception: ', '');
-      AppLogger.log('TRANSLATE', '批量翻译失败：$msg');
-      for (final s in batch) {
-        s.state = TranslationState.failed;
-        s.error = msg;
-        unawaited(_persistSegmentUpdate(s));
+      final canRetry = !_isNonRetryableError(msg) &&
+          job.attempt < maxTranslateRetries &&
+          epoch == _queueEpoch &&
+          !_disposed;
+
+      if (canRetry) {
+        final nextAttempt = job.attempt + 1;
+        final isRateLimit = msg.contains('429') || msg.toLowerCase().contains('rate');
+        final waitMs = isRateLimit
+            ? (4000 * nextAttempt)
+            : (1500 * math.pow(2, job.attempt).toInt());
+
+        AppLogger.log(
+          'TRANSLATE',
+          '批量翻译异常（$msg），${(waitMs / 1000).toStringAsFixed(1)}s 后自动重试 ($nextAttempt/$maxTranslateRetries)',
+        );
+        _retryBanner = '遇错自动重试 ($nextAttempt/$maxTranslateRetries)，等待 ${(waitMs / 1000).round()}s…';
+        for (final s in batch) {
+          s.state = TranslationState.waiting;
+          s.error = '自动重试中 ($nextAttempt/$maxTranslateRetries)…';
+        }
+        _notify();
+
+        await Future<void>.delayed(Duration(milliseconds: waitMs));
+        if (!_disposed && epoch == _queueEpoch) {
+          // 若批次较大且已重试失败一次，自动对半拆分，避免超长输出截断或超时
+          if (batch.length >= 6 && nextAttempt >= 2) {
+            final mid = batch.length ~/ 2;
+            AppLogger.log('TRANSLATE', '自动拆分大批次（${batch.length} 句 → $mid + ${batch.length - mid} 句）重试');
+            _batchQueue.add(_TranslationJob(batch.sublist(0, mid), attempt: nextAttempt));
+            _batchQueue.add(_TranslationJob(batch.sublist(mid), attempt: nextAttempt));
+          } else {
+            _batchQueue.add(_TranslationJob(batch, attempt: nextAttempt));
+          }
+        }
+      } else {
+        AppLogger.log('TRANSLATE', '批量翻译最终失败（共尝试 ${job.attempt + 1} 次）：$msg');
+        for (final s in batch) {
+          s.state = TranslationState.failed;
+          s.error = msg;
+          unawaited(_persistSegmentUpdate(s));
+        }
       }
     }
     _scheduleExport();

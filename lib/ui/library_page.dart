@@ -1,3 +1,6 @@
+import 'dart:io';
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../core/app_settings.dart';
@@ -112,7 +115,7 @@ class _LibraryPageState extends State<LibraryPage> {
         builder: (ctx, setLocal) => AlertDialog(
           title: Text(existing == null ? '新建文件夹' : '编辑文件夹'),
           content: SizedBox(
-            width: 460,
+            width: math.min(460, MediaQuery.sizeOf(ctx).width * 0.86),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -207,7 +210,7 @@ class _LibraryPageState extends State<LibraryPage> {
         builder: (ctx, setLocal) => AlertDialog(
           title: Text(existing == null ? '新建课程' : '编辑课程'),
           content: SizedBox(
-            width: 460,
+            width: math.min(460, MediaQuery.sizeOf(ctx).width * 0.86),
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -366,8 +369,8 @@ class _LibraryPageState extends State<LibraryPage> {
       builder: (ctx) => AlertDialog(
         title: Text(title),
         content: SizedBox(
-          width: 420,
-          height: 320,
+          width: math.min(420, MediaQuery.sizeOf(ctx).width * 0.86),
+          height: math.min(320, MediaQuery.sizeOf(ctx).height * 0.5),
           child: ListView(
             children: [
               ListTile(
@@ -468,6 +471,29 @@ class _LibraryPageState extends State<LibraryPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 640;
+    final isMobilePlatform = Platform.isIOS || Platform.isAndroid;
+
+    final searchField = TextField(
+      controller: _searchCtrl,
+      decoration: InputDecoration(
+        isDense: true,
+        prefixIcon: const Icon(Icons.search),
+        hintText: '搜索课程名、日语原文或中文译文…',
+        border: const OutlineInputBorder(),
+        suffixIcon: _isSearching
+            ? IconButton(
+                icon: const Icon(Icons.clear),
+                onPressed: () {
+                  _searchCtrl.clear();
+                  _reload();
+                },
+              )
+            : null,
+      ),
+      onChanged: (_) => _reload(),
+    );
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('课堂同传助手'),
@@ -492,48 +518,54 @@ class _LibraryPageState extends State<LibraryPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 顶部操作栏：搜索 + 新建文件夹 + 新建课程
+              // 顶部操作栏：手机端全宽搜索 + 双按钮等宽排布，桌面端单行流式排布
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 320,
-                      child: TextField(
-                        controller: _searchCtrl,
-                        decoration: InputDecoration(
-                          isDense: true,
-                          prefixIcon: const Icon(Icons.search),
-                          hintText: '搜索课程名、日语原文或中文译文…',
-                          border: const OutlineInputBorder(),
-                          suffixIcon: _isSearching
-                              ? IconButton(
-                                  icon: const Icon(Icons.clear),
-                                  onPressed: () {
-                                    _searchCtrl.clear();
-                                    _reload();
-                                  },
-                                )
-                              : null,
-                        ),
-                        onChanged: (_) => _reload(),
+                padding: EdgeInsets.fromLTRB(compact ? 12 : 16, 10, compact ? 12 : 16, 8),
+                child: compact
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          searchField,
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: _isSearching ? null : () => _createOrEditFolder(),
+                                  icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+                                  label: const Text('新建文件夹'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: FilledButton.icon(
+                                  onPressed: _isSearching ? null : () => _createOrEditCourse(),
+                                  icon: const Icon(Icons.add, size: 18),
+                                  label: const Text('新建课程'),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      )
+                    : Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          SizedBox(width: 320, child: searchField),
+                          OutlinedButton.icon(
+                            onPressed: _isSearching ? null : () => _createOrEditFolder(),
+                            icon: const Icon(Icons.create_new_folder_outlined),
+                            label: const Text('新建文件夹'),
+                          ),
+                          FilledButton.icon(
+                            onPressed: _isSearching ? null : () => _createOrEditCourse(),
+                            icon: const Icon(Icons.add),
+                            label: const Text('新建课程'),
+                          ),
+                        ],
                       ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _isSearching ? null : () => _createOrEditFolder(),
-                      icon: const Icon(Icons.create_new_folder_outlined),
-                      label: const Text('新建文件夹'),
-                    ),
-                    FilledButton.icon(
-                      onPressed: _isSearching ? null : () => _createOrEditCourse(),
-                      icon: const Icon(Icons.add),
-                      label: const Text('新建课程'),
-                    ),
-                  ],
-                ),
               ),
 
               // 面包屑导航
@@ -548,8 +580,8 @@ class _LibraryPageState extends State<LibraryPage> {
                         : _buildDirectoryList(cs),
               ),
 
-              // 底部提示当前磁盘笔记保存目录
-              if (!_isSearching && _currentDiskPath.isNotEmpty)
+              // 桌面端底部提示当前磁盘笔记保存目录（手机端隐藏冗长沙盒路径）
+              if (!isMobilePlatform && !_isSearching && _currentDiskPath.isNotEmpty)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                   color: cs.surfaceContainerHighest.withValues(alpha: 0.4),
