@@ -20,7 +20,7 @@ import UIKit
   }
 }
 
-/// 原生调用苹果 SFSpeechRecognizer（优先端侧离线识别，自动分段续听突破 1 分钟限制）。
+/// 原生调用苹果 SFSpeechRecognizer（优先端侧离线识别，停顿感知平滑轮换 + 详细诊断日志）。
 final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private var eventSink: FlutterEventSink?
   private let audioEngine = AVAudioEngine()
@@ -28,15 +28,19 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
   private let requestLock = NSLock()
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
-  private var restartTimer: Timer?
+  private var watchdogTimer: Timer?
 
   private var isRunning = false
   private var tapInstalled = false
+  private var isOnDevice = false
   private var taskGeneration = 0
   private var consecutiveErrors = 0
   private var localeId = "ja-JP"
   private var contextualTerms: [String] = []
   private var lastText = ""
+  private var taskStartedAt = Date()
+  private var lastResultAt = Date()
+  private var receivedAnyResultInTask = false
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let instance = AppleSpeechPlugin()
@@ -147,6 +151,7 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       ])
     }
     speechRecognizer = recognizer
+    isOnDevice = recognizer.supportsOnDeviceRecognition
 
     let audioSession = AVAudioSession.sharedInstance()
     try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
@@ -168,19 +173,46 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
 
     isRunning = true
     consecutiveErrors = 0
-    startRecognitionTask()
-    emit("ready", recognizer.supportsOnDeviceRecognition ? "on_device" : "online")
+    emit("ready", isOnDevice ? "on_device" : "online")
+    emit("log", "AVAudioEngine 已启动 (\(Int(format.sampleRate))Hz)，onDevice=\(isOnDevice)")
+    startRecognitionTask(reason: "initial")
+
+    // 每 2 秒检查一次：只在合适停顿或接近系统上限时轮换，避免在老师说话中间强行切断
+    watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+      self?.checkRotation()
+    }
   }
 
-  private func startRecognitionTask() {
-    guard isRunning, let recognizer = speechRecognizer else { return }
+  private func checkRotation() {
+    guard isRunning else { return }
+    let now = Date()
+    let age = now.timeIntervalSince(taskStartedAt)
+    let idle = now.timeIntervalSince(lastResultAt)
 
-    restartTimer?.invalidate()
-    restartTimer = nil
+    // 离线模式上限放宽（软轮换 90s 等停顿，硬轮换 150s）；在线模式软轮换 45s，硬轮换 55s
+    let softLimit: TimeInterval = isOnDevice ? 90.0 : 45.0
+    let hardLimit: TimeInterval = isOnDevice ? 150.0 : 55.0
+
+    if (age >= softLimit && idle >= 0.8) || age >= hardLimit {
+      let reason = age >= hardLimit ? "hard_limit(\(Int(age))s)" : "pause_rotate(\(Int(age))s)"
+      if !lastText.isEmpty {
+        emit("segment_end", lastText)
+        lastText = ""
+      }
+      startRecognitionTask(reason: reason)
+    }
+  }
+
+  private func startRecognitionTask(reason: String) {
+    guard isRunning, let recognizer = speechRecognizer else { return }
 
     taskGeneration += 1
     let gen = taskGeneration
     lastText = ""
+    taskStartedAt = Date()
+    lastResultAt = Date()
+    receivedAnyResultInTask = false
+    emit("log", "启动识别任务 #\(gen) (reason=\(reason))")
 
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.shouldReportPartialResults = true
@@ -188,19 +220,23 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     if #available(iOS 16.0, *) {
       request.addsPunctuation = true
     }
-    if recognizer.supportsOnDeviceRecognition {
+    if isOnDevice {
       request.requiresOnDeviceRecognition = true
     }
     if !contextualTerms.isEmpty {
       request.contextualStrings = Array(contextualTerms.prefix(100))
     }
 
+    // 先把新 request 挂到音频 tap 上，再结束旧 task，尽量减少切换瞬间的音频丢失
+    let oldRequest = recognitionRequest
+    let oldTask = recognitionTask
     requestLock.lock()
-    recognitionRequest?.endAudio()
     recognitionRequest = request
     requestLock.unlock()
 
-    recognitionTask?.cancel()
+    oldRequest?.endAudio()
+    oldTask?.cancel()
+
     recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
       guard let self = self else { return }
       DispatchQueue.main.async {
@@ -208,27 +244,37 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
 
         if let result = result {
           self.consecutiveErrors = 0
+          self.receivedAnyResultInTask = true
+          self.lastResultAt = Date()
           let text = result.bestTranscription.formattedString
           self.lastText = text
           self.emit("text", text)
           if result.isFinal {
+            self.emit("log", "任务 #\(gen) 返回 isFinal (len=\(text.count))")
             self.emit("segment_end", text)
-            self.startRecognitionTask()
+            self.lastText = ""
+            self.startRecognitionTask(reason: "is_final")
             return
           }
         }
 
         if let error = error {
+          let nsErr = error as NSError
+          self.emit("log", "任务 #\(gen) 结束/错误：domain=\(nsErr.domain) code=\(nsErr.code) msg=\(nsErr.localizedDescription)")
           if !self.lastText.isEmpty {
             self.emit("segment_end", self.lastText)
             self.lastText = ""
           }
-          self.consecutiveErrors += 1
-          // 静音超时或单次任务结束时自动无缝重启；仅连续多次立即失败才报错
+          // 若任务已经正常运行过或只是静音超时（1110 / 203），不算连续启动失败
+          if self.receivedAnyResultInTask || nsErr.code == 1110 || nsErr.code == 203 {
+            self.consecutiveErrors = 0
+          } else {
+            self.consecutiveErrors += 1
+          }
           if self.consecutiveErrors <= 5 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
               guard let self = self, self.isRunning, self.taskGeneration == gen else { return }
-              self.startRecognitionTask()
+              self.startRecognitionTask(reason: "recover_\(nsErr.code)")
             }
           } else {
             self.emit("error", "苹果语音识别中断：\(error.localizedDescription)")
@@ -237,23 +283,13 @@ final class AppleSpeechPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         }
       }
     }
-
-    // 每 50 秒主动平滑轮换一次任务，避免长时间听课触发系统单次任务上限
-    restartTimer = Timer.scheduledTimer(withTimeInterval: 50.0, repeats: false) { [weak self] _ in
-      guard let self = self, self.isRunning, self.taskGeneration == gen else { return }
-      if !self.lastText.isEmpty {
-        self.emit("segment_end", self.lastText)
-        self.lastText = ""
-      }
-      self.startRecognitionTask()
-    }
   }
 
   private func stopSession() {
     isRunning = false
     taskGeneration += 1
-    restartTimer?.invalidate()
-    restartTimer = nil
+    watchdogTimer?.invalidate()
+    watchdogTimer = nil
 
     requestLock.lock()
     recognitionRequest?.endAudio()

@@ -12,6 +12,7 @@ import '../audio/system_audio.dart';
 import '../data/database.dart';
 import '../data/library_files.dart';
 import '../llm/translator.dart';
+import 'app_logger.dart';
 import 'app_settings.dart';
 import 'segmenter.dart';
 
@@ -231,6 +232,7 @@ class SessionController extends ChangeNotifier {
       return;
     }
     status = SessionStatus.running;
+    AppLogger.log('SESSION', '开始听课：${course.name}，识别=${provider.label}');
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _notify());
     _notify();
   }
@@ -479,6 +481,7 @@ class SessionController extends ChangeNotifier {
     } catch (e) {
       seg.state = TranslationState.failed;
       seg.error = e.toString().replaceFirst('Exception: ', '');
+      AppLogger.log('TRANSLATE', '翻译失败：${seg.error}');
     }
     unawaited(_persistSegmentUpdate(seg));
     _scheduleExport();

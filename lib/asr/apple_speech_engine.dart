@@ -1,35 +1,36 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../core/app_logger.dart';
 import 'asr_engine.dart';
 import 'windows_live_captions_engine.dart' show normalizeLiveCaption;
 
 /// 针对苹果 SFSpeechRecognizer 的稳定提交器。
 ///
-/// 苹果语音识别每次回调都会返回「本次任务从头到尾的完整文本」，而且会不断根据上下文
-/// 回改前面的标点或同音字（例如加减逗号、改写已识别的词）。
-/// 本追踪器通过：
-/// 1. 忽略标点的模糊前缀对齐，防止苹果回改旧文时把前面整段重复提交；
-/// 2. 只有当句子后面已经继续说出后续内容，或文本稳定超过停顿阈值时才提交，
-///    避免还在识别/改写中的半句话被提前拆碎上传。
+/// 苹果语音识别每次回调都会返回「当前任务的累计文本」，同时存在两个特性：
+/// 1. 会不断回改前面几秒的标点或同音字（例如加减逗号、改写汉字）；
+/// 2. 在本机离线模式下，长时间停顿或内部切句时，有时会**不触发 isFinal/error 就把文本重置为新句子**。
+///
+/// 本追踪器处理以上两种情况：
+/// - 检测到文本突然大幅缩短且开头不再匹配旧文时，立刻识别为苹果内部重置，先提交残余尾句再从头接续；
+/// - 正常改写时，通过忽略标点的模糊锚点对齐跳过已提交部分，绝不倒退重发；
+/// - 只有当句子后面已有后续文字，或停顿超过阈值时才提交，避免半句被拆碎。
 class AppleTranscriptTracker {
   AppleTranscriptTracker({
     this.punctuationIdle = const Duration(milliseconds: 650),
     this.plainIdle = const Duration(milliseconds: 1200),
     this.minCommaClauseLength = 20,
+    this.onResetDetected,
   });
 
-  /// 结尾已有句号/问号/感叹号时，等待多久无变化即提交。
   final Duration punctuationIdle;
-
-  /// 结尾没有句末标点时，等待多久无变化即提交。
   final Duration plainIdle;
-
-  /// 长句中遇到逗号切分前，该分句至少需要达到的字符数。
   final int minCommaClauseLength;
+  final void Function(int oldCommittedLen, int newLen)? onResetDetected;
 
   static final _stripPunct = RegExp(r'[\s。！？!?．.、，,「」『』（）()]+');
   static final _strongEnd = RegExp(r'[。！？!?]');
@@ -37,19 +38,42 @@ class AppleTranscriptTracker {
 
   String _committedNorm = '';
   String _lastRaw = '';
+  String _lastRawNorm = '';
   String _uncommitted = '';
   DateTime _lastChange = DateTime.now();
 
   static String _norm(String s) => s.replaceAll(_stripPunct, '');
+
+  /// 判断苹果是不是在没有通知 isFinal 的情况下内部清空重置了文本。
+  bool _looksLikeInternalReset(String rawNorm) {
+    if (_committedNorm.length < 4 || rawNorm.isEmpty) return false;
+
+    // 情况 1：新文本比已提交文本短了至少 4 个字，且开头不像是旧文的前缀
+    if (rawNorm.length + 4 <= _committedNorm.length) {
+      final probeLen = math.min(4, rawNorm.length);
+      final probe = rawNorm.substring(0, probeLen);
+      final headWindow = _committedNorm.substring(0, math.min(20, _committedNorm.length));
+      if (!headWindow.contains(probe)) return true;
+    }
+
+    // 情况 2：相比上一帧突然骤减超过 12 个字，且新开头与上一帧开头完全无关
+    if (_lastRawNorm.length >= 16 && rawNorm.length + 12 <= _lastRawNorm.length) {
+      final probeLen = math.min(5, rawNorm.length);
+      final probe = rawNorm.substring(0, probeLen);
+      final prevHead = _lastRawNorm.substring(0, math.min(20, _lastRawNorm.length));
+      if (!prevHead.contains(probe)) return true;
+    }
+
+    return false;
+  }
 
   /// 在 [raw] 中找到已经提交过的 [_committedNorm] 对应的结束字符下标，
   /// 允许苹果对旧文做标点增删或小幅改写而不触发重发。
   int _findResumeIndex(String raw) {
     if (_committedNorm.isEmpty) return 0;
 
-    // 构造 raw 中每个“非标点字符”在原始字符串中的位置映射
     final normBuf = StringBuffer();
-    final rawIndexAfter = <int>[]; // rawIndexAfter[k] = 消耗第 k+1 个规范字符后的 raw 下标
+    final rawIndexAfter = <int>[];
     for (var i = 0; i < raw.length; i++) {
       final ch = raw[i];
       if (!_stripPunct.hasMatch(ch)) {
@@ -65,7 +89,7 @@ class AppleTranscriptTracker {
       return _skipTrailingPunct(raw, rawIndexAfter[_committedNorm.length - 1]);
     }
 
-    // 2. 模糊锚点匹配：用已提交末尾 4~12 字在预期位置附近定位（覆盖苹果回改前文同音字/补字）
+    // 2. 模糊锚点匹配：用已提交末尾 4~12 字在预期位置附近定位
     final expectedEnd = _committedNorm.length;
     for (final anchorLen in const [12, 9, 6, 4]) {
       if (_committedNorm.length < anchorLen) continue;
@@ -74,7 +98,6 @@ class AppleTranscriptTracker {
       final searchEnd = (expectedEnd + 25).clamp(0, rawNorm.length);
       if (searchStart >= searchEnd) continue;
       final window = rawNorm.substring(searchStart, searchEnd);
-      // 取窗口内最靠近 expectedEnd 的匹配
       var bestIdx = -1;
       var bestDist = 1 << 30;
       var pos = 0;
@@ -94,14 +117,13 @@ class AppleTranscriptTracker {
       }
     }
 
-    // 3. 兜底：若苹果大幅改写导致锚点找不到，按已提交长度推进，绝不倒退重发
+    // 3. 兜底：若已提交长度仍大于等于新文本长度，说明是同段小幅缩短而非重置，等待新内容
     if (rawNorm.length <= _committedNorm.length) {
       return raw.length;
     }
     return _skipTrailingPunct(raw, rawIndexAfter[_committedNorm.length - 1]);
   }
 
-  /// 跳过紧跟在已提交文字后面的标点与空格。
   int _skipTrailingPunct(String raw, int index) {
     var i = index;
     while (i < raw.length && _stripPunct.hasMatch(raw[i])) {
@@ -117,12 +139,24 @@ class AppleTranscriptTracker {
     if (cleaned == _lastRaw) {
       return (const [], _uncommitted);
     }
+
+    final rawNorm = _norm(cleaned);
+    final committed = <String>[];
+
+    // 检测苹果内部自动重置：先刷出上一段残余尾句，再重置游标从头接收新文本
+    if (_looksLikeInternalReset(rawNorm)) {
+      onResetDetected?.call(_committedNorm.length, rawNorm.length);
+      final prevTail = _commitTail();
+      if (prevTail.isNotEmpty) committed.add(prevTail);
+      _committedNorm = '';
+    }
+
     _lastRaw = cleaned;
+    _lastRawNorm = rawNorm;
     _lastChange = ts;
 
     final resumeAt = _findResumeIndex(cleaned);
     var rest = cleaned.substring(resumeAt).trim();
-    final committed = <String>[];
 
     while (rest.isNotEmpty) {
       final cut = _findStableCut(rest);
@@ -139,9 +173,7 @@ class AppleTranscriptTracker {
     return (committed, _uncommitted);
   }
 
-  /// 只有在切分点之后已经说出足够多新内容时才立即切分，避免切在苹果仍在改写的尾部。
   int _findStableCut(String text) {
-    // 1. 强句末标点（。！？）：后面已有 >= 3 个非标点字说明苹果已经说完这句并进入下一句
     for (final m in _strongEnd.allMatches(text)) {
       final after = _norm(text.substring(m.end));
       if (after.length >= 3) {
@@ -149,7 +181,6 @@ class AppleTranscriptTracker {
       }
     }
 
-    // 2. 长句中的逗号（、，,）：前面已有 >= minCommaClauseLength 字，且后面已有 >= 5 字
     for (final m in _comma.allMatches(text)) {
       final before = _norm(text.substring(0, m.start));
       final after = _norm(text.substring(m.end));
@@ -161,14 +192,12 @@ class AppleTranscriptTracker {
     return -1;
   }
 
-  /// 停顿检测：结尾有句号时等待 [punctuationIdle]，否则等待 [plainIdle] 无变化即提交。
   String checkIdle({DateTime? now}) {
     final ts = now ?? DateTime.now();
     if (_uncommitted.isEmpty) return '';
     final endsWithStrong = _strongEnd.hasMatch(_uncommitted[_uncommitted.length - 1]);
     final wait = endsWithStrong ? punctuationIdle : plainIdle;
     if (ts.difference(_lastChange) < wait) return '';
-    // 只有一两个无意义虚词且没句号时继续等，除非超过 2 秒
     if (!endsWithStrong &&
         _norm(_uncommitted).length < 3 &&
         ts.difference(_lastChange) < const Duration(seconds: 2)) {
@@ -177,7 +206,6 @@ class AppleTranscriptTracker {
     return _commitTail();
   }
 
-  /// 任务分段结束（50 秒轮换或停止听课）时提交剩余内容并重置状态。
   List<String> finishSegment([String? finalRaw]) {
     final out = <String>[];
     if (finalRaw != null && finalRaw.isNotEmpty) {
@@ -201,6 +229,7 @@ class AppleTranscriptTracker {
   void reset() {
     _committedNorm = '';
     _lastRaw = '';
+    _lastRawNorm = '';
     _uncommitted = '';
   }
 
@@ -208,7 +237,6 @@ class AppleTranscriptTracker {
 }
 
 /// 直接调用 iOS 自带苹果语音识别（SFSpeechRecognizer，优先本机离线识别）。
-/// 无需下载额外模型、零费用，支持课程术语表提示，并自动无缝轮换突破单次 1 分钟限制。
 class AppleSpeechAsrEngine extends AsrEngine {
   AppleSpeechAsrEngine({this.terms = const []});
 
@@ -219,7 +247,10 @@ class AppleSpeechAsrEngine extends AsrEngine {
 
   static bool get isSupported => !kIsWeb && Platform.isIOS;
 
-  final _tracker = AppleTranscriptTracker();
+  late final _tracker = AppleTranscriptTracker(
+    onResetDetected: (oldLen, newLen) =>
+        AppLogger.log('APPLE_ASR', '检测到苹果内部重置文本：旧已提交 $oldLen 字 → 新快照 $newLen 字，已自动重置游标'),
+  );
   StreamSubscription<dynamic>? _sub;
   Timer? _idleTimer;
   bool _closing = false;
@@ -234,31 +265,41 @@ class AppleSpeechAsrEngine extends AsrEngine {
     }
 
     _tracker.reset();
+    AppLogger.log('APPLE_ASR', '准备启动苹果自带语音识别，术语提示 ${terms.length} 条');
     _sub = _events.receiveBroadcastStream().listen(
       (raw) {
         if (raw is! Map) return;
         final type = raw['type'] as String? ?? '';
         final value = raw['value'] as String? ?? '';
         switch (type) {
+          case 'ready':
+            AppLogger.log('APPLE_ASR', '就绪，模式：$value');
+          case 'log':
+            AppLogger.log('APPLE_NATIVE', value);
           case 'text':
             final (sentences, tail) = _tracker.update(value);
             for (final s in sentences) {
+              AppLogger.log('APPLE_ASR', '提交句子(${s.length}字)：${_preview(s)}');
               emit(AsrFinal(s));
               emit(const AsrEndpoint());
             }
             emit(AsrPartial(tail));
           case 'segment_end':
+            AppLogger.log('APPLE_ASR', '分段结束(原始长度 ${value.length})');
             final sentences = _tracker.finishSegment(value);
             for (final s in sentences) {
+              AppLogger.log('APPLE_ASR', '分段刷出(${s.length}字)：${_preview(s)}');
               emit(AsrFinal(s));
               emit(const AsrEndpoint());
             }
             emit(const AsrPartial(''));
           case 'error':
+            AppLogger.log('APPLE_ASR', '错误：$value');
             if (!_closing) emit(AsrError(value));
         }
       },
       onError: (Object e) {
+        AppLogger.log('APPLE_ASR', '事件流异常：$e');
         if (!_closing) emit(AsrError('苹果语音识别异常：$e'));
       },
     );
@@ -269,9 +310,11 @@ class AppleSpeechAsrEngine extends AsrEngine {
         'terms': terms,
       });
     } on PlatformException catch (e) {
+      AppLogger.log('APPLE_ASR', '启动失败：${e.code} ${e.message}');
       await _cleanup();
       throw Exception(e.message ?? '无法启动苹果语音识别');
     } catch (e) {
+      AppLogger.log('APPLE_ASR', '启动异常：$e');
       await _cleanup();
       rethrow;
     }
@@ -279,12 +322,15 @@ class AppleSpeechAsrEngine extends AsrEngine {
     _idleTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
       final committed = _tracker.checkIdle();
       if (committed.isNotEmpty) {
+        AppLogger.log('APPLE_ASR', '停顿提交(${committed.length}字)：${_preview(committed)}');
         emit(AsrFinal(committed));
         emit(const AsrEndpoint());
         emit(AsrPartial(_tracker.preview));
       }
     });
   }
+
+  static String _preview(String s) => s.length <= 28 ? s : '${s.substring(0, 28)}…';
 
   @override
   void sendAudio(Uint8List pcm) {}
@@ -302,6 +348,7 @@ class AppleSpeechAsrEngine extends AsrEngine {
   @override
   Future<void> close() async {
     _closing = true;
+    AppLogger.log('APPLE_ASR', '停止苹果语音识别');
     final remaining = _tracker.finishSegment();
     for (final s in remaining) {
       emit(AsrFinal(s));

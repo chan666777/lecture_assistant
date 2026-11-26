@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'core/app_logger.dart';
 import 'core/app_settings.dart';
 import 'data/database.dart';
 import 'ui/library_page.dart';
@@ -10,6 +11,7 @@ import 'ui/library_page.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settings = await AppSettings.load();
+  await AppLogger.init(settings);
   final db = await LectureDatabase.open();
   runApp(LectureApp(settings: settings, db: db));
 }

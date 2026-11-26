@@ -249,5 +249,36 @@ void main() {
       expect(s2, ['突き止めるとかほんとに証拠を集めてとかって言うわけじゃなくて、']);
       expect(tail, 'なんかすごい悲しい話だったね');
     });
+
+    test('recovers immediately without blackout when Apple internally resets transcript', () {
+      var resetCount = 0;
+      final tracker = AppleTranscriptTracker(
+        onResetDetected: (_, _) => resetCount++,
+      );
+      final t0 = DateTime(2026, 11, 26, 10, 30, 0);
+
+      // 先积累一段较长的已提交文本
+      final (s1, _) = tracker.update(
+        '前回は需要と供給の基本的な考え方について説明しましたね。今日は価格弾力性',
+        now: t0,
+      );
+      expect(s1, ['前回は需要と供給の基本的な考え方について説明しましたね。']);
+
+      // 苹果在没有触发 isFinal 的情况下内部把快照清空重头开始新句
+      final (s2, tail2) = tracker.update(
+        '次のページを見てください',
+        now: t0.add(const Duration(seconds: 2)),
+      );
+      expect(resetCount, 1);
+      expect(s2, ['今日は価格弾力性']); // 上一段未提交尾巴被保住
+      expect(tail2, '次のページを見てください'); // 新句立刻可见，不会被吞掉
+
+      final (s3, tail3) = tracker.update(
+        '次のページを見てください。ここにグラフがあります。',
+        now: t0.add(const Duration(seconds: 3)),
+      );
+      expect(s3, ['次のページを見てください。']);
+      expect(tail3, 'ここにグラフがあります。');
+    });
   });
 }

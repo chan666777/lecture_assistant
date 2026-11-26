@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
 
@@ -5,6 +6,7 @@ import '../asr/apple_speech_engine.dart';
 import '../asr/model_manager.dart';
 import '../asr/windows_live_captions_engine.dart';
 import '../audio/system_audio.dart';
+import '../core/app_logger.dart';
 import '../core/app_settings.dart';
 import '../llm/translator.dart';
 
@@ -90,6 +92,48 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _deleteModel() async {
     await LocalModelManager.deleteDefault();
     await _checkLocalModel();
+  }
+
+  Future<void> _showLogs() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        final content = AppLogger.dump();
+        return AlertDialog(
+          title: const Text('运行日志'),
+          content: SizedBox(
+            width: 640,
+            height: 420,
+            child: SingleChildScrollView(
+              reverse: true,
+              child: SelectableText(
+                content.isEmpty ? '暂无日志记录' : content,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () async {
+                await AppLogger.clear();
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('清空'),
+            ),
+            TextButton(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: AppLogger.dump()));
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('已复制运行日志')),
+                );
+              },
+              child: const Text('复制'),
+            ),
+            FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('关闭')),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _testTranslation() async {
@@ -289,6 +333,33 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                   const SizedBox(height: 4),
                   Text('术语会同时提供给语音识别（提高识别率）和翻译（统一译法）。', style: hintStyle),
+
+                  const _Section('诊断日志'),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _showLogs,
+                        icon: const Icon(Icons.article_outlined),
+                        label: const Text('查看运行日志'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          Clipboard.setData(ClipboardData(text: AppLogger.dump()));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('已复制运行日志到剪贴板')),
+                          );
+                        },
+                        icon: const Icon(Icons.copy_outlined),
+                        label: const Text('复制日志'),
+                      ),
+                    ],
+                  ),
+                  if (AppLogger.logFilePath != null) ...[
+                    const SizedBox(height: 4),
+                    SelectableText('日志文件：${AppLogger.logFilePath}', style: hintStyle),
+                  ],
                   const SizedBox(height: 24),
                 ],
               ),
