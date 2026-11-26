@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import '../core/app_settings.dart';
+import 'apple_speech_engine.dart';
 import 'asr_engine.dart';
 import 'local_sherpa_engine.dart';
 import 'windows_live_captions_engine.dart';
@@ -16,6 +17,8 @@ AsrEngine createAsrEngine(AppSettings s, {List<String> hintTerms = const []}) {
       return DemoAsrEngine();
     case AsrProvider.windowsLiveCaptions:
       return WindowsLiveCaptionsAsrEngine();
+    case AsrProvider.appleSpeech:
+      return AppleSpeechAsrEngine(terms: hintTerms);
     case AsrProvider.localSherpa:
       return LocalSherpaAsrEngine(customModelDir: s.localModelDir);
     case AsrProvider.soniox:

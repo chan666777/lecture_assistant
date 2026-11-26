@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -5,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 enum AsrProvider {
   demo('演示模式（无需 Key）', ''),
   windowsLiveCaptions('Windows 自带实时字幕（推荐・免模型）', ''),
+  appleSpeech('苹果自带语音识别（推荐・离线免费）', ''),
   localSherpa('本地离线（SenseVoice）', 'sense-voice-int8'),
   soniox('Soniox', 'stt-rt-v6'),
   deepgram('Deepgram', 'nova-3'),
@@ -17,10 +20,13 @@ enum AsrProvider {
   bool get needsKey =>
       this != AsrProvider.demo &&
       this != AsrProvider.localSherpa &&
-      this != AsrProvider.windowsLiveCaptions;
+      this != AsrProvider.windowsLiveCaptions &&
+      this != AsrProvider.appleSpeech;
   bool get isLocal => this == AsrProvider.localSherpa;
   bool get usesAppAudioCapture =>
-      this != AsrProvider.demo && this != AsrProvider.windowsLiveCaptions;
+      this != AsrProvider.demo &&
+      this != AsrProvider.windowsLiveCaptions &&
+      this != AsrProvider.appleSpeech;
 }
 
 /// 音频采集来源（Windows 支持系统音频直录）。
@@ -67,9 +73,12 @@ class AppSettings extends ChangeNotifier {
 
   // ---------- 语音识别 ----------
   AsrProvider get asrProvider {
-    final name = _s('asr.provider', AsrProvider.demo.name);
+    final fallback = (!kIsWeb && Platform.isIOS)
+        ? AsrProvider.appleSpeech
+        : AsrProvider.demo;
+    final name = _s('asr.provider', fallback.name);
     return AsrProvider.values
-        .firstWhere((e) => e.name == name, orElse: () => AsrProvider.demo);
+        .firstWhere((e) => e.name == name, orElse: () => fallback);
   }
 
   set asrProvider(AsrProvider p) => _set('asr.provider', p.name);

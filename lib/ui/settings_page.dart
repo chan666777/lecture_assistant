@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:record/record.dart';
 
+import '../asr/apple_speech_engine.dart';
 import '../asr/model_manager.dart';
 import '../asr/windows_live_captions_engine.dart';
 import '../audio/system_audio.dart';
@@ -138,7 +139,8 @@ class _SettingsPageState extends State<SettingsPage> {
                     decoration: const InputDecoration(labelText: '识别服务', border: OutlineInputBorder()),
                     items: [
                       for (final e in AsrProvider.values)
-                        if (e != AsrProvider.windowsLiveCaptions || WindowsLiveCaptionsAsrEngine.isSupported)
+                        if ((e != AsrProvider.windowsLiveCaptions || WindowsLiveCaptionsAsrEngine.isSupported) &&
+                            (e != AsrProvider.appleSpeech || AppleSpeechAsrEngine.isSupported))
                           DropdownMenuItem(value: e, child: Text(e.label)),
                     ],
                     onChanged: (v) {
@@ -389,6 +391,9 @@ class _SettingsPageState extends State<SettingsPage> {
         AsrProvider.windowsLiveCaptions =>
           '直接调用 Windows 11 自带「实时字幕」（Win+Ctrl+L）：完全离线免费、无需下载大模型，'
               '既能识别电脑网课声音也能识别麦克风（在系统实时字幕右上角齿轮中开启「包含麦克风音频」并选择日语）。',
+        AsrProvider.appleSpeech =>
+          '直接调用 iOS 系统自带的苹果日语语音识别（SFSpeechRecognizer）：优先本机离线识别、免费免下载模型，'
+              '支持课程术语表增强，自动分段续听不受单次 1 分钟限制，遇到逗号或停顿 1 秒即提交翻译。',
         AsrProvider.localSherpa => '使用 sherpa-onnx 在本机离线识别日语（SenseVoice int8 + Silero VAD），无需联网、零费用。',
         AsrProvider.soniox => '日语识别准确、延迟低，适合课堂实时字幕（推荐）。soniox.com 注册获取 Key。',
         AsrProvider.deepgram => '延迟很低，日语使用 nova-3 模型。deepgram.com 注册获取 Key。',
